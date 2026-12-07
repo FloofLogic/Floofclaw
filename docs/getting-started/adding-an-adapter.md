@@ -1,4 +1,5 @@
 # Adding an adapter
+<!-- ai-doc: category=getting-started | tasks="Quickstart walkthrough for adding a native C channel adapter directory under adapters/" | tags="adding-an-adapter, fc-adapter, custom-adapter" -->
 
 **Preconditions:** a C11 compiler, `make`, and a POSIX userland.
 

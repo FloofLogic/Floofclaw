@@ -1,4 +1,5 @@
 #include "request.h"
+#include "kind.h"
 
 #include "../bus/media_manifest.h"
 
@@ -171,6 +172,21 @@ static int writer_json_escaped(BodyWriter *w, const char *text) {
   return 0;
 }
 
+size_t llm_json_escaped_len(const char *text) {
+  BodyWriter w = {0};
+  if (writer_json_escaped(&w, text) != 0 || w.failed) return SIZE_MAX;
+  return w.pos;
+}
+
+int llm_prompt_check_budget(const char *prompt,
+                            size_t *escaped_len_out,
+                            size_t *cap_out) {
+  size_t escaped = llm_json_escaped_len(prompt ? prompt : "");
+  if (escaped_len_out) *escaped_len_out = escaped;
+  if (cap_out) *cap_out = LLM_TEXT_ESCAPED_PROMPT_MAX;
+  return escaped <= LLM_TEXT_ESCAPED_PROMPT_MAX ? 0 : -1;
+}
+
 static int writer_json_string(BodyWriter *w, const char *text) {
   return writer_text(w, "\"") == 0 &&
          writer_json_escaped(w, text) == 0 &&
@@ -322,64 +338,13 @@ static int valid_media_type(const char *media_type) {
   return saw_slash && side_len > 0;
 }
 
-static int is_openai_image(const char *media_type) {
-  return strcmp(media_type, "image/png") == 0 ||
-         strcmp(media_type, "image/jpeg") == 0 ||
-         strcmp(media_type, "image/webp") == 0 ||
-         strcmp(media_type, "image/gif") == 0;
-}
-
-static int is_anthropic_image(const char *media_type) {
-  return is_openai_image(media_type);
-}
-
-static int is_openai_document(const char *media_type) {
-  return strcmp(media_type, "application/pdf") == 0 ||
-         strcmp(media_type, "text/plain") == 0 ||
-         strcmp(media_type, "text/markdown") == 0 ||
-         strcmp(media_type, "text/csv") == 0 ||
-         strcmp(media_type, "application/json") == 0 ||
-         strcmp(media_type, "application/msword") == 0 ||
-         strcmp(media_type,
-                "application/vnd.openxmlformats-officedocument."
-                "wordprocessingml.document") == 0 ||
-         strcmp(media_type, "application/vnd.ms-excel") == 0 ||
-         strcmp(media_type,
-                "application/vnd.openxmlformats-officedocument."
-                "spreadsheetml.sheet") == 0 ||
-         strcmp(media_type, "application/vnd.ms-powerpoint") == 0 ||
-         strcmp(media_type,
-                "application/vnd.openxmlformats-officedocument."
-                "presentationml.presentation") == 0;
-}
-
-static int is_gemini_media(const char *media_type) {
-  return strncmp(media_type, "image/", 6U) == 0 ||
-         strncmp(media_type, "audio/", 6U) == 0 ||
-         strncmp(media_type, "video/", 6U) == 0 ||
-         strcmp(media_type, "application/pdf") == 0;
-}
-
-static int provider_accepts_media(const char *kind, const char *media_type) {
-  if (strcmp(kind, "gemini_key") == 0) return is_gemini_media(media_type);
-  if (strcmp(kind, "http") == 0)
-    return is_anthropic_image(media_type) ||
-           strcmp(media_type, "application/pdf") == 0;
-  if (strcmp(kind, "openai_responses") == 0)
-    return is_openai_image(media_type) ||
-           is_openai_document(media_type);
-  if (strcmp(kind, "openai_chat") == 0 ||
-      strcmp(kind, "openai_compat") == 0)
-    return is_openai_image(media_type);
-  return strcmp(kind, "mock") == 0;
-}
-
 static int has_terminated_field(const char *field, size_t cap) {
   return field && memchr(field, '\0', cap) != NULL;
 }
 
 int llm_request_validate(const char *provider_kind, const LlmRequest *request,
                          char *err, size_t err_len) {
+  const LlmKindSpec *spec;
   uint64_t total = 0U;
   if (err && err_len > 0U) err[0] = '\0';
   if (!provider_kind || !request || !request->text)
@@ -389,12 +354,8 @@ int llm_request_validate(const char *provider_kind, const LlmRequest *request,
                          request->media_count, FC_MEDIA_MAX_ITEMS);
   if (request->media_count > 0U && !request->media)
     return request_error(err, err_len, "media descriptor array is missing");
-  if (strcmp(provider_kind, "mock") != 0 &&
-      strcmp(provider_kind, "http") != 0 &&
-      strcmp(provider_kind, "openai_chat") != 0 &&
-      strcmp(provider_kind, "openai_compat") != 0 &&
-      strcmp(provider_kind, "openai_responses") != 0 &&
-      strcmp(provider_kind, "gemini_key") != 0)
+  spec = llm_kind_find(provider_kind);
+  if (!spec)
     return request_error(err, err_len, "provider kind '%s' is unsupported",
                          provider_kind);
 
@@ -418,7 +379,7 @@ int llm_request_validate(const char *provider_kind, const LlmRequest *request,
         total + media->size_bytes > FC_MEDIA_MAX_TOTAL_BYTES)
       return request_error(err, err_len, "media total exceeds limit");
     total += media->size_bytes;
-    if (!provider_accepts_media(provider_kind, media->media_type))
+    if (!spec->accepts_media || !spec->accepts_media(media->media_type))
       return request_error(err, err_len,
                            "provider kind '%s' does not support MIME type '%s'",
                            provider_kind, media->media_type);
@@ -437,143 +398,515 @@ static int write_data_uri(BodyWriter *w, const LlmMedia *media) {
          writer_base64_file(w, media) == 0 ? 0 : -1;
 }
 
+const char *llm_tool_name_to_wire(const char *canonical_name) {
+  if (!canonical_name) return "";
+  if (strcmp(canonical_name, "task.update") == 0) return "task_update";
+  return canonical_name;
+}
+
+const char *llm_tool_name_from_wire(const char *wire_name) {
+  if (!wire_name) return "";
+  if (strcmp(wire_name, "task_update") == 0) return "task.update";
+  return wire_name;
+}
+
+static int request_has_nonempty_tools(const LlmRequest *request, JsonRef *arr_out) {
+  JsonRef arr;
+  if (!request || !request->tools_json || !request->tools_json[0]) return 0;
+  if (json_ref_from_text(request->tools_json, &arr) != 0 ||
+      arr.type != JSON_REF_ARRAY ||
+      json_ref_array_size(&arr) == 0U)
+    return 0;
+  if (arr_out) *arr_out = arr;
+  return 1;
+}
+
+static int request_uses_structured(const LlmProfile *profile,
+                                   const LlmRequest *request) {
+  if (!profile || !request) return 0;
+  if (profile->tool_calling == LLM_TOOL_CALLING_PROMPT) return 0;
+  return (request->system && request->system[0]) ||
+         (request->messages && request->message_count > 0U) ||
+         request_has_nonempty_tools(request, NULL);
+}
+
+int llm_request_uses_native_tools(const LlmProfile *profile,
+                                  const LlmRequest *request) {
+  if (!profile || !request) return 0;
+  if (profile->tool_calling == LLM_TOOL_CALLING_PROMPT) return 0;
+  return request_has_nonempty_tools(request, NULL);
+}
+
+static int writer_json_ref_raw(BodyWriter *w, const JsonRef *ref) {
+  if (!w || !ref || !ref->start || !ref->end || ref->end < ref->start) return -1;
+  return writer_bytes(w, ref->start, (size_t)(ref->end - ref->start));
+}
+
+/* Gemini's FunctionDeclaration.parameters uses the v1beta OpenAPI-3.0 Schema
+ * protobuf subset, not full JSON Schema draft-07/2020-12. Keywords like
+ * allOf/if/then/else/const/oneOf/not/additionalProperties/$schema/$defs cause
+ * HTTP 400 INVALID_ARGUMENT. Keep only Gemini-supported Schema fields while
+ * preserving arbitrary argument names inside "properties": { ... }. FloofClaw's
+ * local validator still enforces the full original action.json args_schema. */
+static int gemini_schema_key_allowed(const char *key) {
+  return strcmp(key, "type") == 0 ||
+         strcmp(key, "format") == 0 ||
+         strcmp(key, "title") == 0 ||
+         strcmp(key, "description") == 0 ||
+         strcmp(key, "nullable") == 0 ||
+         strcmp(key, "enum") == 0 ||
+         strcmp(key, "maxItems") == 0 ||
+         strcmp(key, "minItems") == 0 ||
+         strcmp(key, "properties") == 0 ||
+         strcmp(key, "required") == 0 ||
+         strcmp(key, "minProperties") == 0 ||
+         strcmp(key, "maxProperties") == 0 ||
+         strcmp(key, "minimum") == 0 ||
+         strcmp(key, "maximum") == 0 ||
+         strcmp(key, "minLength") == 0 ||
+         strcmp(key, "maxLength") == 0 ||
+         strcmp(key, "pattern") == 0 ||
+         strcmp(key, "items") == 0 ||
+         strcmp(key, "anyOf") == 0 ||
+         strcmp(key, "propertyOrdering") == 0;
+}
+
+static int writer_gemini_schema_node(BodyWriter *w, const JsonRef *ref,
+                                     int in_properties_map, int depth) {
+  if (!w || !ref || depth > 24) return -1;
+  if (ref->type == JSON_REF_OBJECT) {
+    size_t cursor = 0U;
+    char key[128];
+    JsonRef val;
+    int first = 1;
+    int has_explicit_nullable = 0;
+    int emit_nullable_from_type = 0;
+    if (!in_properties_map) {
+      JsonRef nul;
+      if (json_ref_object_get(ref, "nullable", &nul) == 0)
+        has_explicit_nullable = 1;
+    }
+    if (writer_text(w, "{") != 0) return -1;
+    while (json_ref_object_iter(ref, &cursor, key, sizeof(key), &val) == 1) {
+      if (!in_properties_map && !gemini_schema_key_allowed(key))
+        continue;
+      if (!in_properties_map && strcmp(key, "type") == 0 &&
+          val.type == JSON_REF_ARRAY) {
+        /* Normalize JSON Schema nullable union ["string","null"] -> "string" + nullable:true. */
+        size_t n = json_ref_array_size(&val);
+        char chosen[32] = "";
+        for (size_t i = 0; i < n; ++i) {
+          JsonRef elem;
+          char t[32] = "";
+          if (json_ref_array_get(&val, i, &elem) != 0 ||
+              json_ref_string_copy(&elem, t, sizeof(t)) != 0)
+            continue;
+          if (strcmp(t, "null") == 0) {
+            emit_nullable_from_type = 1;
+          } else if (!chosen[0]) {
+            snprintf(chosen, sizeof(chosen), "%s", t);
+          }
+        }
+        if (!chosen[0]) continue;
+        if ((!first && writer_text(w, ",") != 0) ||
+            writer_text(w, "\"type\":") != 0 ||
+            writer_json_string(w, chosen) != 0)
+          return -1;
+        first = 0;
+        continue;
+      }
+      if ((!first && writer_text(w, ",") != 0) ||
+          writer_json_string(w, key) != 0 ||
+          writer_text(w, ":") != 0)
+        return -1;
+      if (in_properties_map) {
+        if (writer_gemini_schema_node(w, &val, 0, depth + 1) != 0)
+          return -1;
+      } else if (strcmp(key, "properties") == 0) {
+        if (writer_gemini_schema_node(w, &val, 1, depth + 1) != 0)
+          return -1;
+      } else if (strcmp(key, "items") == 0 || strcmp(key, "anyOf") == 0) {
+        if (writer_gemini_schema_node(w, &val, 0, depth + 1) != 0)
+          return -1;
+      } else {
+        if (writer_json_ref_raw(w, &val) != 0)
+          return -1;
+      }
+      first = 0;
+    }
+    if (emit_nullable_from_type && !has_explicit_nullable) {
+      if ((!first && writer_text(w, ",") != 0) ||
+          writer_text(w, "\"nullable\":true") != 0)
+        return -1;
+    }
+    return writer_text(w, "}");
+  }
+  if (ref->type == JSON_REF_ARRAY) {
+    size_t n = json_ref_array_size(ref);
+    if (writer_text(w, "[") != 0) return -1;
+    for (size_t i = 0; i < n; ++i) {
+      JsonRef item;
+      if (json_ref_array_get(ref, i, &item) != 0) return -1;
+      if ((i > 0U && writer_text(w, ",") != 0) ||
+          writer_gemini_schema_node(w, &item, 0, depth + 1) != 0)
+        return -1;
+    }
+    return writer_text(w, "]");
+  }
+  return writer_json_ref_raw(w, ref);
+}
+
+static int writer_gemini_schema(BodyWriter *w, const JsonRef *ref, int depth) {
+  return writer_gemini_schema_node(w, ref, 0, depth);
+}
+
+typedef enum {
+  TOOLS_WIRE_ANTHROPIC = 0,
+  TOOLS_WIRE_OPENAI_CHAT,
+  TOOLS_WIRE_OPENAI_RESPONSES,
+  TOOLS_WIRE_GEMINI
+} ToolsWireShape;
+
+static int writer_tools_array(BodyWriter *w, const JsonRef *tools_arr,
+                              ToolsWireShape shape) {
+  size_t n = json_ref_array_size(tools_arr);
+  int wrote = 0;
+  if (shape == TOOLS_WIRE_GEMINI) {
+    if (writer_text(w, "[{\"functionDeclarations\":[") != 0) return -1;
+  } else {
+    if (writer_text(w, "[") != 0) return -1;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    JsonRef item, args_ref;
+    char name[LLM_NAME_MAX] = "";
+    char *desc = NULL;
+    JsonRef desc_ref;
+    const char *wire_name;
+    int is_last = (i + 1U == n);
+    if (json_ref_array_get(tools_arr, i, &item) != 0 ||
+        item.type != JSON_REF_OBJECT ||
+        json_ref_object_get_string(&item, "name", name, sizeof(name)) != 0 ||
+        !name[0] ||
+        json_ref_object_get_object(&item, "args", &args_ref) != 0)
+      return -1;
+    if (json_ref_object_get(&item, "description", &desc_ref) == 0 &&
+        desc_ref.type == JSON_REF_STRING)
+      desc = json_ref_string_dup(&desc_ref);
+    wire_name = llm_tool_name_to_wire(name);
+    if (wrote && writer_text(w, ",") != 0) { free(desc); return -1; }
+    if (shape == TOOLS_WIRE_ANTHROPIC) {
+      if (writer_text(w, "{\"name\":") != 0 ||
+          writer_json_string(w, wire_name) != 0 ||
+          writer_text(w, ",\"description\":") != 0 ||
+          writer_json_string(w, desc ? desc : "") != 0 ||
+          writer_text(w, ",\"input_schema\":") != 0 ||
+          writer_json_ref_raw(w, &args_ref) != 0 ||
+          (is_last && writer_text(w, ",\"cache_control\":{\"type\":\"ephemeral\"}") != 0) ||
+          writer_text(w, "}") != 0) {
+        free(desc);
+        return -1;
+      }
+    } else if (shape == TOOLS_WIRE_OPENAI_CHAT) {
+      if (writer_text(w, "{\"type\":\"function\",\"function\":{\"name\":") != 0 ||
+          writer_json_string(w, wire_name) != 0 ||
+          writer_text(w, ",\"description\":") != 0 ||
+          writer_json_string(w, desc ? desc : "") != 0 ||
+          writer_text(w, ",\"parameters\":") != 0 ||
+          writer_json_ref_raw(w, &args_ref) != 0 ||
+          writer_text(w, "}}") != 0) {
+        free(desc);
+        return -1;
+      }
+    } else if (shape == TOOLS_WIRE_OPENAI_RESPONSES) {
+      if (writer_text(w, "{\"type\":\"function\",\"name\":") != 0 ||
+          writer_json_string(w, wire_name) != 0 ||
+          writer_text(w, ",\"description\":") != 0 ||
+          writer_json_string(w, desc ? desc : "") != 0 ||
+          writer_text(w, ",\"parameters\":") != 0 ||
+          writer_json_ref_raw(w, &args_ref) != 0 ||
+          writer_text(w, "}") != 0) {
+        free(desc);
+        return -1;
+      }
+    } else {
+      if (writer_text(w, "{\"name\":") != 0 ||
+          writer_json_string(w, wire_name) != 0 ||
+          writer_text(w, ",\"description\":") != 0 ||
+          writer_json_string(w, desc ? desc : "") != 0 ||
+          writer_text(w, ",\"parameters\":") != 0 ||
+          writer_gemini_schema(w, &args_ref, 0) != 0 ||
+          writer_text(w, "}") != 0) {
+        free(desc);
+        return -1;
+      }
+    }
+    free(desc);
+    wrote++;
+  }
+  if (shape == TOOLS_WIRE_GEMINI)
+    return writer_text(w, "]}]");
+  return writer_text(w, "]");
+}
+
+static size_t effective_messages(const LlmProfile *profile,
+                                 const LlmRequest *request,
+                                 LlmMessage *fallback_out) {
+  if (request_uses_structured(profile, request) &&
+      request->messages && request->message_count > 0U)
+    return request->message_count;
+  fallback_out->role = "user";
+  fallback_out->content = request->text ? request->text : "";
+  return 1U;
+}
+
+static size_t media_target_index(const LlmMessage *msgs, size_t count) {
+  size_t idx = count > 0U ? count - 1U : 0U;
+  for (size_t i = count; i > 0U; --i) {
+    if (msgs[i - 1U].role && strcmp(msgs[i - 1U].role, "user") == 0)
+      return i - 1U;
+  }
+  return idx;
+}
+
 static int serialize_anthropic(const LlmProfile *profile,
-                               const LlmRequest *request, BodyWriter *w) {
+                               const LlmRequest *request, int streaming,
+                               BodyWriter *w) {
+  LlmMessage fallback = {0};
+  const LlmMessage *msgs;
+  size_t msg_count;
+  size_t media_idx;
+  JsonRef tools_arr;
+  int structured = request_uses_structured(profile, request);
+  int has_tools = structured && request_has_nonempty_tools(request, &tools_arr);
+  msg_count = effective_messages(profile, request, &fallback);
+  msgs = (structured && request->messages && request->message_count > 0U)
+             ? request->messages : &fallback;
+  media_idx = media_target_index(msgs, msg_count);
+
   if (writer_text(w, "{\"model\":\"") != 0 ||
       writer_text(w, profile->model) != 0 ||
       writer_text(w, "\",\"max_tokens\":") != 0 ||
       writer_int(w, profile_max_output_tokens(profile)) != 0)
+    return -1;
+  if (streaming && writer_text(w, ",\"stream\":true") != 0)
     return -1;
   if (profile->effort[0] &&
       (writer_text(w, ",\"output_config\":{\"effort\":") != 0 ||
        writer_json_string(w, profile->effort) != 0 ||
        writer_text(w, "}") != 0))
     return -1;
-  if (writer_text(w, ",\"messages\":[{\"role\":\"user\",\"content\":") != 0)
+  if (structured && request->system && request->system[0]) {
+    if (writer_text(w, ",\"system\":[{\"type\":\"text\",\"text\":") != 0 ||
+        writer_json_string(w, request->system) != 0 ||
+        writer_text(w, ",\"cache_control\":{\"type\":\"ephemeral\"}}]") != 0)
+      return -1;
+  }
+  if (has_tools) {
+    if (writer_text(w, ",\"tools\":") != 0 ||
+        writer_tools_array(w, &tools_arr, TOOLS_WIRE_ANTHROPIC) != 0)
+      return -1;
+  }
+  if (writer_text(w, ",\"messages\":[") != 0)
     return -1;
-  if (request->media_count == 0U) {
-    if (writer_json_string(w, request->text) != 0) return -1;
-  } else {
-    if (writer_text(w, "[{\"type\":\"text\",\"text\":") != 0 ||
-        writer_json_string(w, request->text) != 0 ||
+  for (size_t m = 0; m < msg_count; ++m) {
+    const char *role = (msgs[m].role && strcmp(msgs[m].role, "assistant") == 0)
+                           ? "assistant" : "user";
+    if ((m > 0U && writer_text(w, ",") != 0) ||
+        writer_text(w, "{\"role\":\"") != 0 ||
+        writer_text(w, role) != 0 ||
+        writer_text(w, "\",\"content\":") != 0)
+      return -1;
+    if (request->media_count == 0U || m != media_idx) {
+      if (writer_json_string(w, msgs[m].content ? msgs[m].content : "") != 0)
+        return -1;
+    } else {
+      if (writer_text(w, "[{\"type\":\"text\",\"text\":") != 0 ||
+          writer_json_string(w, msgs[m].content ? msgs[m].content : "") != 0 ||
+          writer_text(w, "}") != 0)
+        return -1;
+      for (size_t i = 0; i < request->media_count; ++i) {
+        const LlmMedia *media = &request->media[i];
+        const char *type = llm_media_is_anthropic_image(media->media_type)
+                               ? "image" : "document";
+        if (writer_text(w, ",{\"type\":\"") != 0 ||
+            writer_text(w, type) != 0 ||
+            writer_text(w, "\",\"source\":{\"type\":\"base64\",\"media_type\":") != 0 ||
+            writer_json_string(w, media->media_type) != 0 ||
+            writer_text(w, ",\"data\":\"") != 0 ||
+            writer_base64_file(w, media) != 0 ||
+            writer_text(w, "\"}}") != 0)
+          return -1;
+      }
+      if (writer_text(w, "]") != 0) return -1;
+    }
+    if (writer_text(w, "}") != 0) return -1;
+  }
+  return writer_text(w, "]}");
+}
+
+static int serialize_openai_messages_body(const LlmProfile *profile,
+                                          const LlmRequest *request,
+                                          int streaming, int is_official_chat,
+                                          BodyWriter *w) {
+  LlmMessage fallback = {0};
+  const LlmMessage *msgs;
+  size_t msg_count;
+  size_t media_idx;
+  JsonRef tools_arr;
+  int structured = request_uses_structured(profile, request);
+  int has_tools = structured && request_has_nonempty_tools(request, &tools_arr);
+  int first_msg = 1;
+  msg_count = effective_messages(profile, request, &fallback);
+  msgs = (structured && request->messages && request->message_count > 0U)
+             ? request->messages : &fallback;
+  media_idx = media_target_index(msgs, msg_count);
+
+  if (writer_text(w, "{\"model\":\"") != 0 ||
+      writer_text(w, profile->model) != 0 ||
+      writer_text(w, is_official_chat ? "\",\"max_completion_tokens\":"
+                                      : "\",\"max_tokens\":") != 0 ||
+      writer_int(w, profile_max_output_tokens(profile)) != 0)
+    return -1;
+  if (profile->effort[0] &&
+      (writer_text(w, ",\"reasoning_effort\":") != 0 ||
+       writer_json_string(w, profile->effort) != 0))
+    return -1;
+  if (!is_official_chat && writer_text(w, ",\"temperature\":0") != 0)
+    return -1;
+  if (writer_text(w, streaming
+                         ? ",\"stream\":true,"
+                           "\"stream_options\":{\"include_usage\":true}"
+                         : ",\"stream\":false") != 0)
+    return -1;
+  if (has_tools) {
+    if (writer_text(w, ",\"tools\":") != 0 ||
+        writer_tools_array(w, &tools_arr, TOOLS_WIRE_OPENAI_CHAT) != 0)
+      return -1;
+  }
+  if (writer_text(w, ",\"messages\":[") != 0)
+    return -1;
+  if (structured && request->system && request->system[0]) {
+    if (writer_text(w, "{\"role\":\"system\",\"content\":") != 0 ||
+        writer_json_string(w, request->system) != 0 ||
         writer_text(w, "}") != 0)
       return -1;
-    for (size_t i = 0; i < request->media_count; ++i) {
-      const LlmMedia *media = &request->media[i];
-      const char *type = is_anthropic_image(media->media_type)
-                             ? "image" : "document";
-      if (writer_text(w, ",{\"type\":\"") != 0 ||
-          writer_text(w, type) != 0 ||
-          writer_text(w, "\",\"source\":{\"type\":\"base64\",\"media_type\":") != 0 ||
-          writer_json_string(w, media->media_type) != 0 ||
-          writer_text(w, ",\"data\":\"") != 0 ||
-          writer_base64_file(w, media) != 0 ||
-          writer_text(w, "\"}}") != 0)
-        return -1;
-    }
-    if (writer_text(w, "]") != 0) return -1;
+    first_msg = 0;
   }
-  return writer_text(w, "}]}");
+  for (size_t m = 0; m < msg_count; ++m) {
+    const char *role = (msgs[m].role && strcmp(msgs[m].role, "assistant") == 0)
+                           ? "assistant" : "user";
+    if ((!first_msg && writer_text(w, ",") != 0) ||
+        writer_text(w, "{\"role\":\"") != 0 ||
+        writer_text(w, role) != 0 ||
+        writer_text(w, "\",\"content\":") != 0)
+      return -1;
+    first_msg = 0;
+    if (request->media_count == 0U || m != media_idx) {
+      if (writer_json_string(w, msgs[m].content ? msgs[m].content : "") != 0)
+        return -1;
+    } else {
+      if (writer_text(w, "[{\"type\":\"text\",\"text\":") != 0 ||
+          writer_json_string(w, msgs[m].content ? msgs[m].content : "") != 0 ||
+          writer_text(w, "}") != 0)
+        return -1;
+      for (size_t i = 0; i < request->media_count; ++i) {
+        if (writer_text(w, ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"") != 0 ||
+            write_data_uri(w, &request->media[i]) != 0 ||
+            writer_text(w, "\"}}") != 0)
+          return -1;
+      }
+      if (writer_text(w, "]") != 0) return -1;
+    }
+    if (writer_text(w, "}") != 0) return -1;
+  }
+  return writer_text(w, "]}");
 }
 
 static int serialize_openai_compat(const LlmProfile *profile,
-                                   const LlmRequest *request, BodyWriter *w) {
-  if (writer_text(w, "{\"model\":\"") != 0 ||
-      writer_text(w, profile->model) != 0 ||
-      writer_text(w, "\",\"max_tokens\":") != 0 ||
-      writer_int(w, profile_max_output_tokens(profile)) != 0)
-    return -1;
-  if (profile->effort[0] &&
-      (writer_text(w, ",\"reasoning_effort\":") != 0 ||
-       writer_json_string(w, profile->effort) != 0))
-    return -1;
-  if (writer_text(w, ",\"temperature\":0,\"stream\":false,"
-                     "\"messages\":[{\"role\":\"user\",\"content\":") != 0)
-    return -1;
-  if (request->media_count == 0U) {
-    if (writer_json_string(w, request->text) != 0) return -1;
-  } else {
-    if (writer_text(w, "[{\"type\":\"text\",\"text\":") != 0 ||
-        writer_json_string(w, request->text) != 0 ||
-        writer_text(w, "}") != 0)
-      return -1;
-    for (size_t i = 0; i < request->media_count; ++i) {
-      if (writer_text(w, ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"") != 0 ||
-          write_data_uri(w, &request->media[i]) != 0 ||
-          writer_text(w, "\"}}") != 0)
-        return -1;
-    }
-    if (writer_text(w, "]") != 0) return -1;
-  }
-  return writer_text(w, "}]}");
+                                   const LlmRequest *request, int streaming,
+                                   BodyWriter *w) {
+  return serialize_openai_messages_body(profile, request, streaming, 0, w);
 }
 
 static int serialize_openai_chat(const LlmProfile *profile,
-                                 const LlmRequest *request, BodyWriter *w) {
-  if (writer_text(w, "{\"model\":\"") != 0 ||
-      writer_text(w, profile->model) != 0 ||
-      writer_text(w, "\",\"max_completion_tokens\":") != 0 ||
-      writer_int(w, profile_max_output_tokens(profile)) != 0)
-    return -1;
-  if (profile->effort[0] &&
-      (writer_text(w, ",\"reasoning_effort\":") != 0 ||
-       writer_json_string(w, profile->effort) != 0))
-    return -1;
-  /* OpenAI reasoning models reject non-default sampling controls. Omitting
-   * temperature works for both reasoning and non-reasoning chat models. */
-  if (writer_text(w, ",\"stream\":false,"
-                     "\"messages\":[{\"role\":\"user\",\"content\":") != 0)
-    return -1;
-  if (request->media_count == 0U) {
-    if (writer_json_string(w, request->text) != 0) return -1;
-  } else {
-    if (writer_text(w, "[{\"type\":\"text\",\"text\":") != 0 ||
-        writer_json_string(w, request->text) != 0 ||
-        writer_text(w, "}") != 0)
-      return -1;
-    for (size_t i = 0; i < request->media_count; ++i) {
-      if (writer_text(w, ",{\"type\":\"image_url\",\"image_url\":{\"url\":\"") != 0 ||
-          write_data_uri(w, &request->media[i]) != 0 ||
-          writer_text(w, "\"}}") != 0)
-        return -1;
-    }
-    if (writer_text(w, "]") != 0) return -1;
-  }
-  return writer_text(w, "}]}");
+                                 const LlmRequest *request, int streaming,
+                                 BodyWriter *w) {
+  return serialize_openai_messages_body(profile, request, streaming, 1, w);
 }
 
 static int serialize_openai_responses(const LlmProfile *profile,
-                                      const LlmRequest *request, BodyWriter *w) {
+                                      const LlmRequest *request, int streaming,
+                                      BodyWriter *w) {
+  LlmMessage fallback = {0};
+  const LlmMessage *msgs;
+  size_t msg_count;
+  size_t media_idx;
+  JsonRef tools_arr;
+  int structured = request_uses_structured(profile, request);
+  int has_tools = structured && request_has_nonempty_tools(request, &tools_arr);
+  msg_count = effective_messages(profile, request, &fallback);
+  msgs = (structured && request->messages && request->message_count > 0U)
+             ? request->messages : &fallback;
+  media_idx = media_target_index(msgs, msg_count);
+
   if (writer_text(w, "{\"model\":\"") != 0 ||
       writer_text(w, profile->model) != 0)
     return -1;
-  if (request->media_count == 0U) {
-    if (writer_text(w, "\",\"input\":") != 0 ||
-        writer_json_string(w, request->text) != 0)
+  if (structured && request->system && request->system[0]) {
+    if (writer_text(w, "\",\"instructions\":") != 0 ||
+        writer_json_string(w, request->system) != 0)
+      return -1;
+    if (writer_text(w, ",\"input\":") != 0) return -1;
+  } else {
+    if (writer_text(w, "\",\"input\":") != 0) return -1;
+  }
+  if (!structured && request->media_count == 0U) {
+    if (writer_json_string(w, request->text) != 0)
       return -1;
   } else {
-    if (writer_text(w, "\",\"input\":[{\"role\":\"user\",\"content\":["
-                       "{\"type\":\"input_text\",\"text\":") != 0 ||
-        writer_json_string(w, request->text) != 0 ||
-        writer_text(w, "}") != 0)
-      return -1;
-    for (size_t i = 0; i < request->media_count; ++i) {
-      const LlmMedia *media = &request->media[i];
-      if (is_openai_image(media->media_type)) {
-        if (writer_text(w, ",{\"type\":\"input_image\",\"image_url\":\"") != 0 ||
-            write_data_uri(w, media) != 0 ||
-            writer_text(w, "\"}") != 0)
+    if (writer_text(w, "[") != 0) return -1;
+    for (size_t m = 0; m < msg_count; ++m) {
+      const char *role = (msgs[m].role && strcmp(msgs[m].role, "assistant") == 0)
+                             ? "assistant" : "user";
+      if ((m > 0U && writer_text(w, ",") != 0) ||
+          writer_text(w, "{\"role\":\"") != 0 ||
+          writer_text(w, role) != 0 ||
+          writer_text(w, "\",\"content\":") != 0)
+        return -1;
+      if (request->media_count == 0U || m != media_idx) {
+        if (writer_json_string(w, msgs[m].content ? msgs[m].content : "") != 0)
           return -1;
       } else {
-        if (writer_text(w, ",{\"type\":\"input_file\",\"filename\":") != 0 ||
-            writer_json_string(w, media->filename) != 0 ||
-            writer_text(w, ",\"file_data\":\"") != 0 ||
-            write_data_uri(w, media) != 0 ||
-            writer_text(w, "\"}") != 0)
+        if (writer_text(w, "[{\"type\":\"input_text\",\"text\":") != 0 ||
+            writer_json_string(w, msgs[m].content ? msgs[m].content : "") != 0 ||
+            writer_text(w, "}") != 0)
           return -1;
+        for (size_t i = 0; i < request->media_count; ++i) {
+          const LlmMedia *media = &request->media[i];
+          if (llm_media_is_openai_image(media->media_type)) {
+            if (writer_text(w, ",{\"type\":\"input_image\",\"image_url\":\"") != 0 ||
+                write_data_uri(w, media) != 0 ||
+                writer_text(w, "\"}") != 0)
+              return -1;
+          } else {
+            if (writer_text(w, ",{\"type\":\"input_file\",\"filename\":") != 0 ||
+                writer_json_string(w, media->filename) != 0 ||
+                writer_text(w, ",\"file_data\":\"") != 0 ||
+                write_data_uri(w, media) != 0 ||
+                writer_text(w, "\"}") != 0)
+              return -1;
+          }
+        }
+        if (writer_text(w, "]") != 0) return -1;
       }
+      if (writer_text(w, "}") != 0) return -1;
     }
-    if (writer_text(w, "]}]") != 0) return -1;
+    if (writer_text(w, "]") != 0) return -1;
+  }
+  if (has_tools) {
+    if (writer_text(w, ",\"tools\":") != 0 ||
+        writer_tools_array(w, &tools_arr, TOOLS_WIRE_OPENAI_RESPONSES) != 0)
+      return -1;
   }
   /* Effort passes through unvalidated; the provider is the authority on
    * which values a model accepts, so e.g. "minimal" is not filtered here. */
@@ -586,27 +919,70 @@ static int serialize_openai_responses(const LlmProfile *profile,
   if (writer_text(w, ",\"max_output_tokens\":") != 0 ||
       writer_int(w, profile_max_output_tokens(profile)) != 0)
     return -1;
-  return writer_text(w, ",\"temperature\":0,\"store\":false,\"stream\":false}");
+  return writer_text(w, streaming
+                            ? ",\"temperature\":0,\"store\":false,\"stream\":true}"
+                            : ",\"temperature\":0,\"store\":false,\"stream\":false}");
 }
 
 static int serialize_gemini(const LlmProfile *profile,
                             const LlmRequest *request, BodyWriter *w) {
-  if (writer_text(w, "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":") != 0 ||
-      writer_json_string(w, request->text) != 0 ||
-      writer_text(w, "}") != 0)
-    return -1;
-  for (size_t i = 0; i < request->media_count; ++i) {
-    const LlmMedia *media = &request->media[i];
-    if (writer_text(w, ",{\"inline_data\":{\"mime_type\":") != 0 ||
-        writer_json_string(w, media->media_type) != 0 ||
-        writer_text(w, ",\"data\":\"") != 0 ||
-        writer_base64_file(w, media) != 0 ||
-        writer_text(w, "\"}}") != 0)
+  LlmMessage fallback = {0};
+  const LlmMessage *msgs;
+  size_t msg_count;
+  size_t media_idx;
+  JsonRef tools_arr;
+  int structured = request_uses_structured(profile, request);
+  int has_tools = structured && request_has_nonempty_tools(request, &tools_arr);
+  msg_count = effective_messages(profile, request, &fallback);
+  msgs = (structured && request->messages && request->message_count > 0U)
+             ? request->messages : &fallback;
+  media_idx = media_target_index(msgs, msg_count);
+
+  if (writer_text(w, "{") != 0) return -1;
+  if (structured && request->system && request->system[0]) {
+    if (writer_text(w, "\"systemInstruction\":{\"parts\":[{\"text\":") != 0 ||
+        writer_json_string(w, request->system) != 0 ||
+        writer_text(w, "}]},") != 0)
       return -1;
   }
-  if (writer_text(w, "]}],\"generationConfig\":{\"temperature\":0,"
-                     "\"responseMimeType\":\"application/json\","
-                     "\"maxOutputTokens\":") != 0 ||
+  if (writer_text(w, "\"contents\":[") != 0) return -1;
+  for (size_t m = 0; m < msg_count; ++m) {
+    /* Gemini requires "model" for assistant turns. */
+    const char *role = (msgs[m].role && strcmp(msgs[m].role, "assistant") == 0)
+                           ? "model" : "user";
+    if ((m > 0U && writer_text(w, ",") != 0) ||
+        writer_text(w, "{\"role\":\"") != 0 ||
+        writer_text(w, role) != 0 ||
+        writer_text(w, "\",\"parts\":[{\"text\":") != 0 ||
+        writer_json_string(w, msgs[m].content ? msgs[m].content : "") != 0 ||
+        writer_text(w, "}") != 0)
+      return -1;
+    if (m == media_idx) {
+      for (size_t i = 0; i < request->media_count; ++i) {
+        const LlmMedia *media = &request->media[i];
+        if (writer_text(w, ",{\"inline_data\":{\"mime_type\":") != 0 ||
+            writer_json_string(w, media->media_type) != 0 ||
+            writer_text(w, ",\"data\":\"") != 0 ||
+            writer_base64_file(w, media) != 0 ||
+            writer_text(w, "\"}}") != 0)
+          return -1;
+      }
+    }
+    if (writer_text(w, "]}") != 0) return -1;
+  }
+  if (writer_text(w, "]") != 0) return -1;
+  if (has_tools) {
+    if (writer_text(w, ",\"tools\":") != 0 ||
+        writer_tools_array(w, &tools_arr, TOOLS_WIRE_GEMINI) != 0)
+      return -1;
+  }
+  /* Gemini rejects responseMimeType: "application/json" when function
+   * declarations are present; keep it only on tool-free JSON prompts. */
+  if (writer_text(w, has_tools
+                         ? ",\"generationConfig\":{\"temperature\":0,\"maxOutputTokens\":"
+                         : ",\"generationConfig\":{\"temperature\":0,"
+                           "\"responseMimeType\":\"application/json\","
+                           "\"maxOutputTokens\":") != 0 ||
       writer_int(w, profile_max_output_tokens(profile)) != 0)
     return -1;
   if (profile->effort[0] && is_gemini_25(profile->model)) {
@@ -628,28 +1004,36 @@ static int serialize_gemini(const LlmProfile *profile,
 }
 
 static int serialize_request(const LlmProfile *profile,
-                             const char *provider_kind,
+                             const LlmKindSpec *spec,
                              const LlmRequest *request,
+                             int streaming,
                              BodyWriter *writer) {
-  if (strcmp(provider_kind, "http") == 0)
-    return serialize_anthropic(profile, request, writer);
-  if (strcmp(provider_kind, "openai_chat") == 0)
-    return serialize_openai_chat(profile, request, writer);
-  if (strcmp(provider_kind, "openai_compat") == 0)
-    return serialize_openai_compat(profile, request, writer);
-  if (strcmp(provider_kind, "openai_responses") == 0)
-    return serialize_openai_responses(profile, request, writer);
-  if (strcmp(provider_kind, "gemini_key") == 0)
-    return serialize_gemini(profile, request, writer);
+  if (!spec) return -1;
+  switch (spec->id) {
+    case LLM_KIND_ANTHROPIC:
+      return serialize_anthropic(profile, request, streaming, writer);
+    case LLM_KIND_OPENAI_CHAT:
+      return serialize_openai_chat(profile, request, streaming, writer);
+    case LLM_KIND_OPENAI_COMPAT:
+      return serialize_openai_compat(profile, request, streaming, writer);
+    case LLM_KIND_OPENAI_RESPONSES:
+      return serialize_openai_responses(profile, request, streaming, writer);
+    case LLM_KIND_GEMINI_KEY:
+      return serialize_gemini(profile, request, writer);
+    case LLM_KIND_MOCK:
+      break;
+  }
   return -1;
 }
 
-int llm_request_body_build(const LlmProfile *profile,
-                           const char *provider_kind,
-                           const LlmRequest *request,
-                           char *text_scratch, size_t text_scratch_len,
-                           LlmRequestBody *out,
-                           char *err, size_t err_len) {
+int llm_request_body_build_ex(const LlmProfile *profile,
+                              const char *provider_kind,
+                              const LlmRequest *request,
+                              int streaming,
+                              char *text_scratch, size_t text_scratch_len,
+                              LlmRequestBody *out,
+                              char *err, size_t err_len) {
+  const LlmKindSpec *spec;
   BodyWriter measure = {0};
   BodyWriter writer;
   char *body = NULL;
@@ -666,34 +1050,48 @@ int llm_request_body_build(const LlmProfile *profile,
     return request_error(err, err_len,
                          "max_output_tokens must be between 1 and %d",
                          LLM_MAX_OUTPUT_TOKENS);
-  if (strcmp(provider_kind, "http") == 0 && profile->effort[0] &&
-      strcmp(profile->effort, "low") != 0 &&
-      strcmp(profile->effort, "medium") != 0 &&
-      strcmp(profile->effort, "high") != 0 &&
-      strcmp(profile->effort, "xhigh") != 0 &&
-      strcmp(profile->effort, "max") != 0)
-    return request_error(
-        err, err_len,
-        "Anthropic effort must be low, medium, high, xhigh, or max");
+  spec = llm_kind_find(provider_kind);
+  if (spec && spec->validate_effort &&
+      spec->validate_effort(profile->effort, err, err_len) != 0)
+    return -1;
   if (llm_request_validate(provider_kind, request, err, err_len) != 0)
     return -1;
-  if (strcmp(provider_kind, "mock") == 0)
+  if (!spec || !spec->is_http)
     return request_error(err, err_len, "mock requests have no HTTP body");
-  if (serialize_request(profile, provider_kind, request, &measure) != 0 ||
+  if (serialize_request(profile, spec, request, streaming, &measure) != 0 ||
       measure.failed || measure.pos == SIZE_MAX)
     return request_error(err, err_len, "request body size overflow");
   if (request->media_count > 0U &&
-      strcmp(provider_kind, "gemini_key") == 0 &&
+      spec->id == LLM_KIND_GEMINI_KEY &&
       measure.pos >= GEMINI_INLINE_REQUEST_MAX_BYTES)
     return request_error(
         err, err_len,
         "Gemini inline media request is %zu bytes; the 20 MB transport "
         "limit requires a Files API upload",
         measure.pos);
-  if (request->media_count == 0U) {
-    if (!text_scratch || measure.pos + 1U > text_scratch_len)
-      return request_error(err, err_len, "text request body exceeds boundary");
+  if (request->media_count == 0U && !request_uses_structured(profile, request)) {
+    if (!text_scratch || text_scratch_len == 0U ||
+        measure.pos + 1U > text_scratch_len)
+      return request_error(
+          err, err_len,
+          "text request body is %zu bytes, exceeding the %zu-byte boundary",
+          measure.pos,
+          text_scratch_len > 0U ? text_scratch_len - 1U : 0U);
     body = text_scratch;
+  } else if (request->media_count == 0U) {
+    if (measure.pos > LLM_STRUCTURED_REQUEST_MAX_BYTES)
+      return request_error(
+          err, err_len,
+          "structured request body is %zu bytes, exceeding the %u-byte boundary",
+          measure.pos, LLM_STRUCTURED_REQUEST_MAX_BYTES);
+    if (text_scratch && measure.pos + 1U <= text_scratch_len) {
+      body = text_scratch;
+    } else {
+      body = (char *)malloc(measure.pos + 1U);
+      if (!body)
+        return request_error(err, err_len, "request body allocation failed");
+      owned = 1;
+    }
   } else {
     body = (char *)malloc(measure.pos + 1U);
     if (!body)
@@ -704,7 +1102,7 @@ int llm_request_body_build(const LlmProfile *profile,
   writer.cap = measure.pos + 1U;
   writer.pos = 0U;
   writer.failed = 0;
-  if (serialize_request(profile, provider_kind, request, &writer) != 0 ||
+  if (serialize_request(profile, spec, request, streaming, &writer) != 0 ||
       writer.failed || writer.pos != measure.pos) {
     if (owned) free(body);
     return request_error(err, err_len,
@@ -716,6 +1114,17 @@ int llm_request_body_build(const LlmProfile *profile,
   out->owned = owned;
   if (err && err_len > 0U) err[0] = '\0';
   return 0;
+}
+
+int llm_request_body_build(const LlmProfile *profile,
+                           const char *provider_kind,
+                           const LlmRequest *request,
+                           char *text_scratch, size_t text_scratch_len,
+                           LlmRequestBody *out,
+                           char *err, size_t err_len) {
+  return llm_request_body_build_ex(profile, provider_kind, request, 0,
+                                   text_scratch, text_scratch_len,
+                                   out, err, err_len);
 }
 
 void llm_request_body_free(LlmRequestBody *body) {

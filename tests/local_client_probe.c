@@ -461,9 +461,9 @@ int main(int argc, char **argv) {
   if (http_get(port, argv[2], "/v1/health", 200,
                "\"schema_version\":1") != 0)
     { fprintf(stderr, "probe failed: health\n"); return 1; }
-  if (http_get(port, argv[2], "/v1/pulse", 200,
-               "\"schema_version\":1") != 0)
-    { fprintf(stderr, "probe failed: pulse\n"); return 1; }
+  if (http_get(port, argv[2], "/v1/pulse", 404,
+               "NOT_FOUND") != 0)
+    { fprintf(stderr, "probe failed: pulse route should be absent\n"); return 1; }
   if (http_get(port, argv[2], "/v1/usage", 200,
                "\"schema_version\":1") != 0)
     { fprintf(stderr, "probe failed: usage\n"); return 1; }

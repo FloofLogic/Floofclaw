@@ -44,8 +44,6 @@ typedef struct {
   double match_pct;
 } CvHeatBucket;
 
-static char g_body[CV_MAX_REQ][CV_REQ_CAP];
-
 static int read_fixed(const char *path, char *out, size_t out_len,
                       size_t *len_out) {
   FILE *f;
@@ -114,7 +112,8 @@ static int request_is_selected(const CvOpts *opts, const CvReq *req) {
   return !opts->call_seq_set || opts->call_seq == req->seq;
 }
 
-static int scan_agent(const CvOpts *opts, CvReq *reqs, int *count,
+static int scan_agent(const CvOpts *opts, char *scratch_body,
+                      size_t scratch_cap, CvReq *reqs, int *count,
                       int *skipped, int *media_excluded, CvReq *selected,
                       int *selected_matches) {
   DIR *runs = opendir("workspace/runs");
@@ -190,7 +189,7 @@ static int scan_agent(const CvOpts *opts, CvReq *reqs, int *count,
       }
       req.seq = seq;
       req.order = (long long)run_no * 1000LL + seq;
-      if (read_fixed(raw_path, g_body[0], sizeof(g_body[0]), &req.len) != 0) {
+      if (read_fixed(raw_path, scratch_body, scratch_cap, &req.len) != 0) {
         (*skipped)++;
         continue;
       }
@@ -309,7 +308,8 @@ static void print_json_string(const char *text) {
   print_json_string_n(text ? text : "", strlen(text ? text : ""));
 }
 
-static void render_agent_json(const CvOpts *opts, const CvReq *reqs,
+static void render_agent_json(const CvOpts *opts, char bodies[][CV_REQ_CAP],
+                              const CvReq *reqs,
                               int count, int skipped, int media_excluded,
                               size_t prefix,
                               const CvHeatBucket *heat, int heat_count) {
@@ -339,7 +339,7 @@ static void render_agent_json(const CvOpts *opts, const CvReq *reqs,
     else
       fputs("null", stdout);
     fputs(",\"raw_request\":", stdout);
-    print_json_string_n(g_body[i], reqs[i].len);
+    print_json_string_n(bodies[i], reqs[i].len);
     putchar('}');
   }
   printf("],\"shared_prefix\":{\"bytes\":%zu,\"percent\":%.1f},"
@@ -476,54 +476,63 @@ int rt_cacheview_main(int argc, char **argv) {
   CvOpts opts;
   CvReq reqs[CV_MAX_REQ], selected;
   CvHeatBucket heat[CV_HEAT_BUCKETS];
+  char (*bodies)[CV_REQ_CAP] = NULL;
   int count = 0, skipped = 0, media_excluded = 0;
   int selected_matches = 0, heat_count;
+  int rc = 1;
   size_t prefix;
   if (parse_opts(argc, argv, &opts) != 0) return 1;
-  if (scan_agent(&opts, reqs, &count, &skipped, &media_excluded, &selected,
-                 &selected_matches) != 0 || count < 2) {
+  bodies = (char (*)[CV_REQ_CAP])malloc(CV_MAX_REQ * sizeof(*bodies));
+  if (!bodies) {
+    fprintf(stderr, "cacheview: out of memory\n");
+    return 1;
+  }
+  if (scan_agent(&opts, bodies[0], sizeof(bodies[0]), reqs, &count, &skipped,
+                 &media_excluded, &selected, &selected_matches) != 0 ||
+      count < 2) {
     fprintf(stderr,
             "cacheview requires at least 2 text-only raw requests for agent "
             "'%s' (media requests excluded: %d)\n",
             opts.agent, media_excluded);
-    return 1;
+    goto done;
   }
   if (opts.run_id) {
     if (selected_matches == 0) {
       fprintf(stderr, "cacheview: no call for agent '%s' in run '%s'\n",
               opts.agent, opts.run_id);
-      return 1;
+      goto done;
     }
     if (!opts.call_seq_set && selected_matches > 1) {
       fprintf(stderr,
               "cacheview: run '%s' has multiple calls for agent '%s'; "
               "add --call <seq>\n", opts.run_id, opts.agent);
-      return 1;
+      goto done;
     }
   }
   sort_latest(reqs, count);
   if (opts.run_id) make_selected_baseline(reqs, count, &selected);
   for (int i = 0; i < count; ++i) {
-    if (read_fixed(reqs[i].raw_path, g_body[i], sizeof(g_body[i]),
+    if (read_fixed(reqs[i].raw_path, bodies[i], sizeof(bodies[i]),
                    &reqs[i].len) != 0)
-      return 1;
+      goto done;
   }
-  prefix = shared_prefix(g_body, reqs, count);
-  heat_count = build_heatmap(g_body, reqs, count, heat, CV_HEAT_BUCKETS);
+  prefix = shared_prefix(bodies, reqs, count);
+  heat_count = build_heatmap(bodies, reqs, count, heat, CV_HEAT_BUCKETS);
   if (opts.agent_readable) {
-    render_agent_json(&opts, reqs, count, skipped, media_excluded, prefix,
-                      heat, heat_count);
-    return 0;
+    render_agent_json(&opts, bodies, reqs, count, skipped, media_excluded,
+                      prefix, heat, heat_count);
+    rc = 0;
+    goto done;
   }
 
   printf("FloofClaw Cache View\n\n=== cached raw prefix ===\n");
-  print_span(g_body[0], prefix, opts.color ? COLOR_GREEN_BRIGHT : "");
+  print_span(bodies[0], prefix, opts.color ? COLOR_GREEN_BRIGHT : "");
   render_heatmap(&opts, heat, heat_count);
   if (opts.run_id) {
     size_t tail = reqs[0].len > prefix ? reqs[0].len - prefix : 0;
     printf("\n=== divergence: %s/%03d after byte %zu ===\n",
            reqs[0].run_id, reqs[0].seq, prefix);
-    print_span(g_body[0] + prefix, tail,
+    print_span(bodies[0] + prefix, tail,
                opts.color ? COLOR_RED_BRIGHT : "");
   } else if (opts.list) {
     printf("\n=== divergent tails after byte %zu ===\n", prefix);
@@ -531,10 +540,13 @@ int rt_cacheview_main(int argc, char **argv) {
       size_t tail = reqs[i].len > prefix ? reqs[i].len - prefix : 0;
       printf("[%d] %s/%03d tail_bytes=%zu\n", i + 1, reqs[i].run_id,
              reqs[i].seq, tail);
-      print_span(g_body[i] + prefix, tail,
+      print_span(bodies[i] + prefix, tail,
                  opts.color ? COLOR_RED_BRIGHT : "");
     }
   }
   render_summary(&opts, reqs, count, skipped, media_excluded, prefix);
-  return 0;
+  rc = 0;
+done:
+  free(bodies);
+  return rc;
 }

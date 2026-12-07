@@ -332,10 +332,8 @@ int usage_cli_states_and_enforces_current_segment_scope(void) {
   rc |= expect_substr(projection,
                       "\"provider_cached_input_tokens\":2",
                       "client usage preserves provider-reported cache tokens");
-  rc |= expect_substr(projection, "\"estimated_usd\":0.00001822",
-                      "client usage reports the complete estimated USD total");
-  rc |= expect_substr(projection, "\"pricing_complete\":true",
-                      "client usage states complete pricing coverage");
+  rc |= expect_no_substr(projection, "usd",
+                         "client usage reports facts, not prices");
   rc |= expect(harness_cli_usage(1, agent_argv, &agent_out,
                                  &agent_exit_code) == 0,
                "capture agent-readable usage output");
@@ -607,86 +605,6 @@ int inspection_record_streams_read_existing_files_and_scope_agents(void) {
   rt_inspection_stream_close(stream);
   free(record);
   rc |= test_reset_workspace();
-  return rc;
-}
-
-int pulse_projection_is_shared_versioned_and_bounded(void) {
-  char projection[RT_XL * 4];
-  char error[RT_MED] = "";
-  int rc = 0;
-  rc |= test_reset_workspace();
-  rc |= test_write_file(
-      "workspace/memory/state/affairs.json",
-      "{\"affairs\":[{\"affair_id\":\"aff_1\","
-      "\"context_id\":\"chat:tests\",\"status\":\"active\","
-      "\"manage\":\"watch it\",\"next_review_at_ms\":0,"
-      "\"created_ms\":10,\"notes\":[{\"text\":\"note one\"}]}]}\n");
-  rc |= test_write_file(
-      "workspace/memory/state/tasks.json",
-      "{\"tasks\":[{\"task_id\":\"task_1\",\"kind\":\"work\","
-      "\"input\":null,\"state\":{\"status\":\"open\",\"work\":\"do it\","
-      "\"done_when\":\"done\",\"work_rev\":2,\"external\":null,"
-      "\"updated_ms\":20}}]}\n");
-  rc |= test_write_file(
-      "workspace/memory/state/operations.json",
-      "{\"operations\":[{\"handle\":\"op_1\",\"action\":\"fixture\","
-      "\"task_id\":\"task_1\",\"status\":\"running\",\"work_rev\":2,"
-      "\"next_poll_at_ms\":0,\"poll_interval_ms\":1000}]}\n");
-  rc |= test_write_file(
-      "workspace/logs/bus.jsonl",
-      "{\"event_id\":\"bus_1\",\"ts\":\"2023-11-14T22:13:19Z\","
-      "\"channel\":\"tests\",\"type\":\"user_message\","
-      "\"payload\":{\"text\":\"hello\",\"ref\":{\"nick\":\"tester\"}}}\n");
-  rc |= test_write_file(
-      "workspace/logs/deliveries.jsonl",
-      "{\"run_id\":\"run_001\",\"request_id\":\"req_1\","
-      "\"delivery\":{\"origin_event_id\":\"bus_1\","
-      "\"text\":\"world\"}}\n");
-  rc |= test_write_file(
-      "workspace/runs/run_001/event_log.jsonl",
-      "{\"event_id\":\"evt_1\",\"ts\":\"2023-11-14T22:13:19Z\","
-      "\"type\":\"user_message\",\"payload\":{}}\n"
-      "{\"event_id\":\"evt_2\",\"ts\":\"2023-11-14T22:13:20Z\","
-      "\"type\":\"action_request\",\"payload\":{\"action\":\"message\"}}\n"
-      "{\"event_id\":\"evt_3\",\"ts\":\"2023-11-14T22:13:21Z\","
-      "\"type\":\"run_done\",\"payload\":{}}\n");
-  rc |= expect(rt_pulse_projection_json(
-                   ".", 1700000000000LL, 40, 25,
-                   projection, sizeof(projection),
-                   error, sizeof(error)) == 0,
-               "C Pulse projection builds from file truth");
-  rc |= expect_substr(projection, "\"schema_version\":1",
-                      "Pulse projection is versioned");
-  rc |= expect_substr(projection, "\"affair_id\":\"aff_1\"",
-                      "Pulse retains affair identity");
-  rc |= expect_substr(projection, "\"dormant\":true",
-                      "Pulse preserves dormant-affair semantics");
-  rc |= expect_substr(projection, "\"task_id\":\"task_1\"",
-                      "Pulse retains task identity");
-  rc |= expect_substr(projection, "\"handle\":\"op_1\"",
-                      "Pulse retains operation identity");
-  rc |= expect_substr(projection, "\"text\":\"hello\"",
-                      "Pulse contains inbound messages");
-  rc |= expect_substr(projection, "\"text\":\"world\"",
-                      "Pulse contains committed outbound deliveries");
-  rc |= expect_substr(projection, "\"outcome\":\"run_done\"",
-                      "Pulse contains the recent durable run outcome");
-  rc |= expect_substr(projection,
-                      "\"limits\":{\"messages\":40,\"runs\":25",
-                      "Pulse publishes its collection limits");
-  rc |= expect(rt_pulse_projection_json(
-                   ".", 1700000000000LL, 1, 0,
-                   projection, sizeof(projection),
-                   error, sizeof(error)) == 0,
-               "Pulse accepts explicit smaller client collection limits");
-  rc |= expect_substr(
-      projection,
-      "\"limits\":{\"messages\":1,\"runs\":0",
-      "Pulse reports the exact requested collection limits");
-  rc |= expect_substr(
-      projection,
-      "\"truncated\":{\"any\":true,\"messages\":true,\"runs\":true",
-      "Pulse reports deterministic message and run truncation");
   return rc;
 }
 

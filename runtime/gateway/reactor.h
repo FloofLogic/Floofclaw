@@ -85,6 +85,7 @@ typedef struct {
   FcReactorModule *modules[FC_REACTOR_MAX_MODULES];
   size_t module_count;
   volatile sig_atomic_t *stop_flag;
+  int stop_fd;
   int default_timeout_ms;
   uint64_t total_ticks;
   uint64_t total_polls;
@@ -100,6 +101,7 @@ void fc_pollset_clear(FcPollSet *ps);
 int  fc_pollset_add(FcPollSet *ps, int fd, short events, FcReactorModule *owner, void *tag);
 
 void fc_reactor_init(FcReactor *r);
+void fc_reactor_set_stop_fd(FcReactor *r, int fd);
 /* Modules are ticked in registration order. Order matters when modules
  * share state (e.g. the jobrunner module must tick before runtime so the
  * runtime sees just-finished jobs). */

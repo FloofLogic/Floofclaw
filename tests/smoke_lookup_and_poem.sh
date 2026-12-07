@@ -74,11 +74,11 @@ assert_openclaw_poem_result() {
   grep -q 'POEM.md' <<<"$out"
   grep -q 'Example Domain' workspace/POEM.md
   test "$(wc -l < workspace/POEM.md | tr -d ' ')" -ge 4
-  grep -q '"source":"main_claw"' "$log"
+  grep -q '"source":"assistant"' "$log"
   grep -Rq '"action":"bash"' workspace/runs/*/event_log.jsonl
   grep -Rq '"action":"write_file"' workspace/runs/*/event_log.jsonl
   grep -Rq 'example.com' workspace/runs/*/event_log.jsonl
-  test "$(grep -Rh '"source":"main_claw"' workspace/runs/*/event_log.jsonl | wc -l | tr -d ' ')" -ge 3
+  test "$(grep -Rh '"source":"assistant"' workspace/runs/*/event_log.jsonl | wc -l | tr -d ' ')" -ge 3
   ! grep -Rq '"source":"openclaw_tool_calls"' workspace/runs/*/event_log.jsonl
   ! grep -Rq '"source":"openclaw_conversation"' workspace/runs/*/event_log.jsonl
   grep -Rq '"type":"operation_result"' workspace/runs/*/event_log.jsonl
@@ -117,7 +117,7 @@ run_openclaw() {
   rm "$network_marker"
   export LLM_MOCK_RESPONSE_PATHS="$PWD/tests/fixtures/smoke/openclaw_lookup_and_poem_tool.json:$PWD/tests/fixtures/smoke/openclaw_lookup_and_poem_write.json:$PWD/tests/fixtures/smoke/openclaw_lookup_and_poem_conversation.json"
   local out run_id
-  out="$(PATH="$network_guard:$PATH" ./bin/fclaw run -a --floop openclaw --text "$openclaw_prompt")"
+  out="$(PATH="$network_guard:$PATH" ./bin/fclaw run -a --floop assistant --text "$openclaw_prompt")"
   printf '%s\n' "$out"
   run_id="$(printf '%s\n' "$out" | sed -n 's/^{"run_id":"\([^"]*\)".*/\1/p')"
   test -n "$run_id"

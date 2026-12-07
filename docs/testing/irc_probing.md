@@ -1,4 +1,5 @@
 # IRC probing — `scripts/irc_probe.py`
+<!-- ai-doc: category=operations | tasks="Run end-to-end automated bot probes over an authorized IRC deployment with scripts/irc_probe.py" | tags="irc-probing, irc-probe-py" -->
 
 Operational how-to for using the IRC probe. The permanent
 convention (Discord for humans, IRC for probes) lives in

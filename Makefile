@@ -117,11 +117,11 @@ SECURE_SRC = \
 	runtime/secure/auth.c
 
 LLM_SRC = \
+	runtime/llm/kind.c \
 	runtime/llm/profile.c \
 	runtime/llm/mock.c \
 	runtime/llm/usage.c \
 	runtime/llm/extract.c \
-	runtime/llm/pricing.c \
 	runtime/llm/normalize.c \
 	runtime/llm/call.c \
 	runtime/llm/provider_limit.c \
@@ -225,7 +225,6 @@ RUNTIME_SRC = \
 	runtime/action_runtime_affair.c \
 	runtime/action_runtime_files.c \
 	runtime/action_runtime_work.c \
-	runtime/action_runtime_workers.c \
 	runtime/action_subprocess.c \
 	runtime/internal_cli.c \
 	runtime/floop.c \
@@ -243,6 +242,8 @@ RUNTIME_SRC = \
 	runtime/operation_state.c \
 	runtime/operation_driver.c \
 	runtime/operation_cli.c \
+	runtime/policy_state.c \
+	runtime/policy_cli.c \
 	runtime/task_artifacts.c \
 	runtime/task_json.c \
 	runtime/task_archive.c \
@@ -254,7 +255,6 @@ RUNTIME_SRC = \
 	runtime/native_agents/workers.c \
 	runtime/trace.c \
 	runtime/view.c \
-	runtime/pulse_projection.c \
 	runtime/usage_cli.c \
 	runtime/cacheview.c \
 	runtime/inspection_stream.c \
@@ -310,7 +310,7 @@ RUNTIME_HDRS = \
 	runtime/secure/auth_targets.h \
 	runtime/secure/auth.h \
 	runtime/llm/llm.h \
-	runtime/llm/pricing.h \
+	runtime/llm/kind.h \
 	runtime/llm/request.h \
 	runtime/llm/media.h \
 	runtime/llm/provider_limit.h \
@@ -362,6 +362,7 @@ INTEGRATION_TEST_SRC = \
 	tests/integration/test_work_ledger_rebuild.c \
 	tests/integration/test_media_handoff.c \
 	tests/integration/test_llm_media_download.c \
+	tests/integration/test_llm_streaming.c \
 	tests/integration/test_provider_limits.c \
 	tests/integration/test_action_catalog.c \
 	tests/integration/test_work_controller.c \
@@ -417,12 +418,12 @@ bin/fclaw_test_all: $(RUNTIME_ALL_SRC) $(RUNTIME_HDRS)
 	@mkdir -p bin
 	$(CC) $(CFLAGS) $(RUNTIME_ALL_SRC) $(LDFLAGS) -o $@
 
-bin/fclaw_unit_tests: $(UNIT_TEST_SRC) runtime/fjson_repair/repair.c runtime/support/json.c runtime/support/fsutil.c runtime/support/duration.c runtime/support/heap_guard.c runtime/support/reconnect_backoff.c runtime/support/http1.c runtime/support/net_tls.c runtime/llm/normalize.c runtime/llm/profile.c runtime/llm/request.c runtime/llm/stream.c runtime/llm/provider_limit.c runtime/llm/pricing.c runtime/llm/usage.c runtime/llm/extract.c runtime/secure/auth.c runtime/secure/auth_targets.c runtime/secure/secret_store.c runtime/secure/action_secret_broker.c
+bin/fclaw_unit_tests: $(UNIT_TEST_SRC) runtime/fjson_repair/repair.c runtime/support/json.c runtime/support/fsutil.c runtime/support/duration.c runtime/support/heap_guard.c runtime/support/reconnect_backoff.c runtime/support/http1.c runtime/support/net_tls.c runtime/llm/kind.c runtime/llm/normalize.c runtime/llm/profile.c runtime/llm/request.c runtime/llm/stream.c runtime/llm/provider_limit.c runtime/llm/usage.c runtime/llm/extract.c runtime/secure/auth.c runtime/secure/auth_targets.c runtime/secure/secret_store.c runtime/secure/action_secret_broker.c
 	@mkdir -p bin
 	$(CC) $(CFLAGS) -Itests \
 		-DTEST_REGISTRY_INC='"test_registry_unit.inc"' \
 		-DDEFAULT_BUDGET_MS=100 \
-		$(UNIT_TEST_SRC) runtime/fjson_repair/repair.c runtime/support/json.c runtime/support/fsutil.c runtime/support/duration.c runtime/support/heap_guard.c runtime/support/reconnect_backoff.c runtime/support/http1.c runtime/support/net_tls.c runtime/llm/normalize.c runtime/llm/profile.c runtime/llm/request.c runtime/llm/stream.c runtime/llm/provider_limit.c runtime/llm/pricing.c runtime/llm/usage.c runtime/llm/extract.c runtime/secure/auth.c runtime/secure/auth_targets.c runtime/secure/secret_store.c runtime/secure/action_secret_broker.c runtime/action_coerce.c $(LDFLAGS) -o $@
+		$(UNIT_TEST_SRC) runtime/fjson_repair/repair.c runtime/support/json.c runtime/support/fsutil.c runtime/support/duration.c runtime/support/heap_guard.c runtime/support/reconnect_backoff.c runtime/support/http1.c runtime/support/net_tls.c runtime/llm/kind.c runtime/llm/normalize.c runtime/llm/profile.c runtime/llm/request.c runtime/llm/stream.c runtime/llm/provider_limit.c runtime/llm/usage.c runtime/llm/extract.c runtime/secure/auth.c runtime/secure/auth_targets.c runtime/secure/secret_store.c runtime/secure/action_secret_broker.c runtime/action_coerce.c $(LDFLAGS) -o $@
 
 bin/fclaw_integration_tests: $(INTEGRATION_TEST_SRC) $(INTEGRATION_RUNTIME_SRC) $(RUNTIME_HDRS)
 	@mkdir -p bin
@@ -445,6 +446,13 @@ bin/fclaw_local_client_probe: tests/local_client_probe.c
 	@mkdir -p bin
 	$(CC) $(CFLAGS) tests/local_client_probe.c -o $@
 
+bin/fclaw_docs_index: tools/docs_index.c
+	@mkdir -p bin
+	$(CC) $(CFLAGS) tools/docs_index.c $(FCLAW_BASE_LDFLAGS) -lm -o $@
+
+checks: bin/fclaw_docs_index
+	./scripts/docs-index.sh --check
+
 unit: bin/fclaw_unit_tests
 	./tests/run_in_isolated_copy.sh ./bin/fclaw_unit_tests
 
@@ -453,7 +461,8 @@ integration: build bin/fclaw_integration_tests
 	./tests/test_fixture_isolation.sh
 
 test:
-	$(MAKE) -j4 build bin/fclaw_unit_tests bin/fclaw_integration_tests bin/fclaw_local_client_probe bin/fclaw_test_all
+	$(MAKE) -j4 build bin/fclaw_unit_tests bin/fclaw_integration_tests bin/fclaw_local_client_probe bin/fclaw_test_all bin/fclaw_docs_index
+	$(MAKE) checks
 	./tests/run_in_isolated_copy.sh ./bin/fclaw_unit_tests
 	./tests/run_integration_parallel.sh
 	./tests/test_fixture_isolation.sh
@@ -464,11 +473,7 @@ test:
 # Keep them out of the sub-minute developer loop, but in release and deep
 # robustness gates through test-full.
 test-build-contracts:
-	./tests/run_in_isolated_copy.sh bash ./tests/test_mock_only_build_contract.sh
-	./tests/run_in_isolated_copy.sh bash ./tests/test_adapter_selection.sh
-	./tests/run_in_isolated_copy.sh ./tests/test_android_arm64_build_contract.sh
-	./tests/run_in_isolated_copy.sh bash ./tests/test_release_small_build_contract.sh
-	./tests/run_in_isolated_copy.sh bash ./tests/test_release_packaging.sh
+	./tests/run_build_contracts_parallel.sh
 
 test-full:
 	$(MAKE) test
@@ -585,7 +590,7 @@ live-smoke: build
 	./tests/live_provider_smoke.sh
 
 clean:
-	rm -f bin/fclaw bin/fclaw_test_all bin/fclaw_unit_tests bin/fclaw_integration_tests bin/fclaw_chaos_check bin/fclaw_thrash_driver bin/fclaw_local_client_probe
+	rm -f bin/fclaw bin/fclaw_test_all bin/fclaw_unit_tests bin/fclaw_integration_tests bin/fclaw_chaos_check bin/fclaw_thrash_driver bin/fclaw_local_client_probe bin/fclaw_docs_index
 	rm -f $(FUZZ_BINS)
 	rm -f bin/actioncore bin/llm-call bin/jf bin/fclaw_setup bin/fclaw_auth
 	rm -f bin/.DS_Store
@@ -637,6 +642,7 @@ release-check:
 help:
 	@printf '%s\n' \
 	  'make build          Build bin/fclaw' \
+	  'make checks         Verify doc metadata, cold-start caps, links, and indexes' \
 	  'make test           Run the routine hermetic release gate' \
 	  'make test-full      Add rebuild/feature-selection contracts' \
 	  'make metrics        Print reproducible release measurements' \
@@ -646,4 +652,7 @@ help:
 	  'make robustness     Run the long major-release/deep-engine gate' \
 	  'make clean          Remove generated binaries'
 
-.PHONY: all build unit integration test test-build-contracts test-full test-small-stack asan ubsan fuzz-build fuzz chaos disk-full thrash robustness live-smoke release release-small metrics public-check release-check help clean
+print-runtime-srcs:
+	@printf '%s\n' $(RUNTIME_SRC)
+
+.PHONY: all build checks unit integration test test-build-contracts test-full test-small-stack asan ubsan fuzz-build fuzz chaos disk-full thrash robustness live-smoke release release-small metrics public-check release-check print-runtime-srcs help clean

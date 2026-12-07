@@ -72,8 +72,8 @@
       "auth_endpoint": "openrouter_key",
       "auth_env": "OPENROUTER_API_KEY",
       "limits": {
-        "rpm": 15,
-        "daily": 500
+        "rpm": 60,
+        "daily": 2000
       }
     },
     {
@@ -83,8 +83,8 @@
       "auth_endpoint": "openrouter_key",
       "auth_env": "OPENROUTER_API_KEY",
       "limits": {
-        "rpm": 15,
-        "daily": 500
+        "rpm": 60,
+        "daily": 2000
       }
     },
     {
@@ -94,8 +94,8 @@
       "auth_endpoint": "gemini_key",
       "auth_env": "GEMINI_API_KEY",
       "limits": {
-        "rpm": 15,
-        "daily": 500
+        "rpm": 60,
+        "daily": 2000
       }
     },
     {

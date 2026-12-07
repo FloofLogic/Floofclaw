@@ -1,4 +1,5 @@
 # Security
+<!-- ai-doc: category=operations | tasks="Security vulnerability reporting, threat posture, and secret-handling rules" | tags="security, vulnerability-reporting, secret-handling" -->
 
 Found a way to make FloofClaw lie, leak, or fall over? We genuinely
 want to know — we spent hundreds of hours trying to do that ourselves

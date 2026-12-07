@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct {
   RtActionRegistry *reg;
@@ -91,27 +92,50 @@ static int action_config_value(const RtActionDef *def, int index,
   return found;
 }
 
-int rt_action_resolve_config(const RtActionDef *def, void *out_buf,
-                             size_t entry_len) {
-  char (*out)[RT_MED] = (char (*)[RT_MED])out_buf;
+int rt_action_resolve_config_cached(const RtActionRegistry *reg,
+                                    const RtActionDef *def,
+                                    char *out_buf, size_t entry_len) {
   int n = 0, i;
-  if (!def || !out || entry_len == 0) return -1;
+  if (!def || !out_buf || entry_len == 0) return -1;
   if (def->config_count == 0) return 0;
   for (i = 0; i < def->config_count; ++i) {
-    char value[RT_MED] = "";
-    int found = action_config_value(def, i, value, sizeof(value));
-    if (found < 0) return -1;
-    if (found == 0) {
-      if (def->config_required[i]) return -1;
-      continue;
+    char value[PATH_MAX] = "";
+    const char *key = def->config_keys[i][0]
+                          ? def->config_keys[i]
+                          : def->config_names[i];
+    const char *cached = NULL;
+    int found = 0;
+    if (reg && (RtActionConfigKind)def->config_kinds[i] != RT_ACTION_CONFIG_PLAIN) {
+      cached = rt_action_cached_config(reg, def->id, key);
+      if (cached && *cached) {
+        if (snprintf(value, sizeof(value), "%s", cached) >= (int)sizeof(value))
+          return -1;
+        found = 1;
+      } else if (def->config_required[i]) {
+        return -1;
+      } else {
+        continue;
+      }
+    } else {
+      found = action_config_value(def, i, value, sizeof(value));
+      if (found < 0) return -1;
+      if (found == 0) {
+        if (def->config_required[i]) return -1;
+        continue;
+      }
     }
-    if (snprintf(out[n], entry_len, "%s=%s", def->config_names[i], value) >=
-        (int)entry_len) {
+    if (snprintf(out_buf + (size_t)n * entry_len, entry_len, "%s=%s",
+                 def->config_names[i], value) >= (int)entry_len) {
       return -1;
     }
     n++;
   }
   return n;
+}
+
+int rt_action_resolve_config(const RtActionDef *def, void *out_buf,
+                             size_t entry_len) {
+  return rt_action_resolve_config_cached(NULL, def, (char *)out_buf, entry_len);
 }
 
 const char *rt_action_cached_config(const RtActionRegistry *reg,
@@ -250,6 +274,8 @@ static int load_action_contract(const char *area_id, const char *dir,
   }
   def->outside_world = outside;
   def->timeout_ms = (int)timeout;
+  (void)json_ref_object_get_bool(&root, "require_approval",
+                                 &def->require_approval);
   (void)json_ref_object_get_bool(&root, "private_credentials",
                                  &def->private_credentials);
   {
@@ -515,6 +541,7 @@ static int cache_typed_config(RtActionRegistry *reg, RtActionDef *def,
       return -1;
     }
     entry = &reg->cached_configs[reg->cached_config_count++];
+    memset(entry, 0, sizeof(*entry));
     snprintf(entry->action_id, sizeof(entry->action_id), "%s", def->id);
     snprintf(entry->key, sizeof(entry->key), "%s", key);
     snprintf(entry->value, sizeof(entry->value), "%s", canonical);
@@ -692,10 +719,122 @@ static void apply_force_disable(RtActionRegistry *reg) {
   free(text);
 }
 
+static int apply_policy_config(RtActionRegistry *reg, char *err, size_t err_len) {
+  char *text = NULL;
+  JsonRef root, pol, gate, actions;
+  long long timeout = RT_POLICY_TIMEOUT_MS_DEFAULT;
+  if (!reg) return -1;
+  reg->policy_gate_argv0[0] = '\0';
+  reg->policy_gate_arg[0] = '\0';
+  reg->policy_timeout_ms = RT_POLICY_TIMEOUT_MS_DEFAULT;
+  if (fs_read_text("config/floofclaw_config.json", &text,
+                   FS_READ_TEXT_DEFAULT_CAP) != 0 || !text)
+    return 0;
+  if (json_ref_first_object(text, &root) != 0 ||
+      json_ref_object_get(&root, "policy", &pol) != 0) {
+    fc_xfree(text);
+    return 0;
+  }
+  if (pol.type != JSON_REF_OBJECT) {
+    snprintf(err, err_len, "config/floofclaw_config.json: policy must be a JSON object");
+    fc_xfree(text);
+    return -1;
+  }
+  if (json_ref_object_get_long(&pol, "timeout_ms", &timeout) == 0) {
+    if (timeout < 100 || timeout > 60000) {
+      snprintf(err, err_len,
+               "config/floofclaw_config.json: policy.timeout_ms must be 100..60000");
+      fc_xfree(text);
+      return -1;
+    }
+    reg->policy_timeout_ms = (int)timeout;
+  }
+  if (json_ref_object_get(&pol, "gate", &gate) == 0 && !json_ref_is_null(&gate)) {
+    char raw_path[PATH_MAX] = "", abs_path[PATH_MAX] = "";
+    if (gate.type == JSON_REF_STRING) {
+      if (json_ref_string_copy(&gate, raw_path, sizeof(raw_path)) != 0 || !raw_path[0]) {
+        snprintf(err, err_len, "config/floofclaw_config.json: policy.gate cannot be empty");
+        fc_xfree(text);
+        return -1;
+      }
+      if (!realpath(raw_path, abs_path) || access(abs_path, X_OK) != 0) {
+        snprintf(err, err_len,
+                 "config/floofclaw_config.json: policy.gate '%s' must be an existing executable",
+                 raw_path);
+        fc_xfree(text);
+        return -1;
+      }
+      snprintf(reg->policy_gate_arg, sizeof(reg->policy_gate_arg), "%s", abs_path);
+    } else if (gate.type == JSON_REF_ARRAY) {
+      JsonRef e0, e1;
+      char cmd[RT_SMALL] = "";
+      if (json_ref_array_size(&gate) != 2 ||
+          json_ref_array_get(&gate, 0, &e0) != 0 ||
+          json_ref_array_get(&gate, 1, &e1) != 0 ||
+          json_ref_string_copy(&e0, cmd, sizeof(cmd)) != 0 ||
+          json_ref_string_copy(&e1, raw_path, sizeof(raw_path)) != 0 ||
+          !is_safe_id(cmd) || strcmp(cmd, "runtime") == 0 || !raw_path[0]) {
+        snprintf(err, err_len,
+                 "config/floofclaw_config.json: policy.gate array must be [command, path]");
+        fc_xfree(text);
+        return -1;
+      }
+      if (!realpath(raw_path, abs_path) || access(abs_path, R_OK) != 0) {
+        snprintf(err, err_len,
+                 "config/floofclaw_config.json: policy.gate target '%s' must be readable",
+                 raw_path);
+        fc_xfree(text);
+        return -1;
+      }
+      snprintf(reg->policy_gate_argv0, sizeof(reg->policy_gate_argv0), "%s", cmd);
+      snprintf(reg->policy_gate_arg, sizeof(reg->policy_gate_arg), "%s", abs_path);
+    } else {
+      snprintf(err, err_len,
+               "config/floofclaw_config.json: policy.gate must be a path string or [cmd, path]");
+      fc_xfree(text);
+      return -1;
+    }
+  }
+  if (json_ref_object_get(&pol, "actions", &actions) == 0 && !json_ref_is_null(&actions)) {
+    if (actions.type != JSON_REF_ARRAY) {
+      snprintf(err, err_len,
+               "config/floofclaw_config.json: policy.actions must be an array of action ids");
+      fc_xfree(text);
+      return -1;
+    }
+    for (size_t i = 0; i < json_ref_array_size(&actions); ++i) {
+      JsonRef entry;
+      char id[RT_SMALL] = "";
+      if (json_ref_array_get(&actions, i, &entry) != 0 ||
+          json_ref_string_copy(&entry, id, sizeof(id)) != 0 || !id[0]) {
+        snprintf(err, err_len,
+                 "config/floofclaw_config.json: policy.actions[%zu] must be a non-empty string", i);
+        fc_xfree(text);
+        return -1;
+      }
+      for (size_t j = 0; j < reg->count; ++j) {
+        if (strcmp(id, "*") == 0 ||
+            (strcmp(id, "outside_world") == 0 && reg->defs[j].outside_world) ||
+            strcmp(reg->defs[j].id, id) == 0)
+          reg->defs[j].require_approval = 1;
+      }
+    }
+  }
+  fc_xfree(text);
+  return 0;
+}
+
 int rt_action_registry_load(RtActionRegistry *reg, char *err, size_t err_len) {
   ActionScan scan;
   if (!reg) return -1;
-  memset(reg, 0, sizeof(*reg));
+  /* Reset counts instead of memsetting the ~900 KiB registry so unused slots
+   * inside a calloc'd RtScheduler stay unfaulted zero pages. Every populated
+   * def and cached_config is zeroed before use. */
+  reg->count = 0;
+  reg->cached_config_count = 0;
+  reg->policy_gate_argv0[0] = '\0';
+  reg->policy_gate_arg[0] = '\0';
+  reg->policy_timeout_ms = RT_POLICY_TIMEOUT_MS_DEFAULT;
   memset(&scan, 0, sizeof(scan));
   scan.reg = reg;
   if (scan_actions_tree(&scan) != 0 || scan.err[0]) {
@@ -707,6 +846,8 @@ int rt_action_registry_load(RtActionRegistry *reg, char *err, size_t err_len) {
     return -1;
   }
   apply_force_disable(reg);
+  if (apply_policy_config(reg, err, err_len) != 0)
+    return -1;
   for (size_t i = 0; i < reg->count; ++i) {
     if (cache_typed_config(reg, &reg->defs[i], err, err_len) != 0)
       return -1;
@@ -919,14 +1060,45 @@ int rt_action_render_registry(const RtActionRegistry *reg,
   return rt_append_text(out, out_len, &pos, visible ? "\n]" : "]");
 }
 
-int rt_action_render_available(const RtActionRegistry *reg, const RtAgentMeta *meta,
-                              char *out, size_t out_len) {
+int rt_action_render_available_with_discovered(const RtActionRegistry *reg,
+                                               const RtAgentMeta *meta,
+                                               const unsigned char *discovered_ids,
+                                               size_t discovered_count,
+                                               char *out, size_t out_len) {
   size_t pos = 0;
   int visible = 0;
+  uint64_t rendered_mask = 0;
   if (!reg || !out || !out_len) return -1;
   out[0] = '\0';
   if (rt_append_text(out, out_len, &pos, "[") != 0) return -1;
-  if (meta && meta->has_action_allowlist) {
+  if (meta && meta->has_bootstrap_actions) {
+    /* Progressive discovery: present bootstrap_actions first in exact
+     * configured order so the tool prefix stays byte-identical across turns,
+     * then append any authorized discovered actions in deterministic order. */
+    for (size_t i = 0; i < meta->bootstrap_action_count; ++i) {
+      unsigned int id = meta->bootstrap_action_ids[i];
+      const RtActionDef *def = id < reg->count ? &reg->defs[id] : NULL;
+      if (!def) return -1;
+      if (def->force_disabled) continue;
+      if (render_available_action(def, visible, out, out_len, &pos) != 0)
+        return -1;
+      rendered_mask |= UINT64_C(1) << def->runtime_id;
+      visible++;
+    }
+    for (size_t i = 0; i < discovered_count && discovered_ids; ++i) {
+      unsigned int id = discovered_ids[i];
+      const RtActionDef *def = id < reg->count ? &reg->defs[id] : NULL;
+      uint64_t bit;
+      if (!def || def->force_disabled || !rt_agent_allows_action(meta, def))
+        continue;
+      bit = UINT64_C(1) << def->runtime_id;
+      if (rendered_mask & bit) continue;
+      if (render_available_action(def, visible, out, out_len, &pos) != 0)
+        return -1;
+      rendered_mask |= bit;
+      visible++;
+    }
+  } else if (meta && meta->has_action_allowlist) {
     /* agent.json order is product policy. Resolve each configured entry back
      * to authoritative manifests without string matching on the hot path.
      * all_actions expands in place and deliberately does not deduplicate
@@ -962,6 +1134,12 @@ int rt_action_render_available(const RtActionRegistry *reg, const RtAgentMeta *m
     }
   }
   return rt_append_text(out, out_len, &pos, visible ? "\n]" : "]");
+}
+
+int rt_action_render_available(const RtActionRegistry *reg, const RtAgentMeta *meta,
+                              char *out, size_t out_len) {
+  return rt_action_render_available_with_discovered(reg, meta, NULL, 0U,
+                                                    out, out_len);
 }
 
 int rt_action_render_definition(const RtActionDef *def,
@@ -1001,23 +1179,31 @@ int rt_action_render_allowed_ids(const RtActionRegistry *reg,
 }
 
 int rt_action_foreach_registered(RtActionVisitor visitor, void *user) {
-  RtActionRegistry reg;
+  RtActionRegistry *reg = NULL;
   char err[RT_LARGE];
+  int rc = 0;
   if (!visitor) return -1;
-  if (rt_action_registry_load(&reg, err, sizeof(err)) != 0) {
+  reg = (RtActionRegistry *)calloc(1, sizeof(*reg));
+  if (!reg) return -1;
+  if (rt_action_registry_load(reg, err, sizeof(err)) != 0) {
     /* A listing that silently shows nothing hides exactly the collision the
      * scan exists to report. */
     fprintf(stderr, "%s\n", err);
+    free(reg);
     return -1;
   }
-  for (size_t i = 0; i < reg.count; ++i) {
-    const RtActionDef *d = &reg.defs[i];
+  for (size_t i = 0; i < reg->count; ++i) {
+    const RtActionDef *d = &reg->defs[i];
     char script[PATH_MAX];
     if (d->exec_kind == RT_ACTION_EXEC_SUBPROCESS)
       snprintf(script, sizeof(script), "%s/%s", d->dir, d->exec_arg);
     else
       snprintf(script, sizeof(script), "runtime:%s", d->exec_arg);
-    if (visitor(d->id, d->area_id, d->dir, d->manifest_path, script, user) != 0) return -1;
+    if (visitor(d->id, d->area_id, d->dir, d->manifest_path, script, user) != 0) {
+      rc = -1;
+      break;
+    }
   }
-  return 0;
+  free(reg);
+  return rc;
 }

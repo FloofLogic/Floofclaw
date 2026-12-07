@@ -21,9 +21,9 @@ cd app/tokenwatch && python3 -m http.server 8004
 Then open `http://127.0.0.1:8004/`. `scripts/up.sh` starts the server and
 refreshes the artifact automatically.
 
-Pricing lives authoritatively in `config/pricing.json`; this directory's
-`pricing.json` is an exact, test-enforced static mirror for the browser. Rates
-are estimates in USD per one million tokens. `pricing.html` lists each
+The runtime records token facts and never prices them. This directory's
+`pricing.json` is the only price table in the repository, owned by this app.
+Rates are estimates in USD per one million tokens. `pricing.html` lists each
 provider/model pair as a separate
 line with the exact input, cached-input, and output assumptions plus the date
 and outbound source for its last known pricing. The document-level

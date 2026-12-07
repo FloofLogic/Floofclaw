@@ -1,4 +1,5 @@
 # Heap budget
+<!-- ai-doc: category=performance | tasks="Verify firmware-style static ownership, heap_guard counters, and per-event malloc allocation limits" | tags="heap-budget, heap-guard, malloc-budget" -->
 
 The runtime uses firmware-style static ownership for persistent scheduler
 state and a measured budget for transient work. The native no-op boundary test

@@ -1,4 +1,5 @@
 # MCP servers
+<!-- ai-doc: category=getting-started | tasks="Configure config/mcp.json and run fclaw mcp sync to generate ordinary actions from MCP tools/list catalogs" | tags="mcp-servers, mcp-json, mcp-sync, mcp-bridge" -->
 
 FloofClaw uses your MCP servers by **generating actions from them**. A
 `tools/list` catalog maps onto `action.json` nearly field for field, so
@@ -144,7 +145,7 @@ To keep a generated tool installed but unusable, mask it in
 Then restart:
 
 ```bash
-./bin/fclaw gateway stop -a && ./bin/fclaw gateway start -a --floop openclaw
+./bin/fclaw gateway stop -a && ./bin/fclaw gateway start -a --floop assistant
 ./bin/fclaw actions -h | grep github__
 ```
 

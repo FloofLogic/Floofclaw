@@ -69,22 +69,24 @@ install one, or accept the risk explicitly by setting actions.${1:-<action>}.san
 # void the confinement for any deployment that lives there. Use
 # "$TMPDIR", `mktemp -t`, or a workspace path instead.
 fclaw_sandbox_scratch() {
-  local root="${1:-}" dir
+  local root="${1:-}" real dir
   [ -n "$root" ] || return 1
-  dir="$root/.fclaw/tmp/$$"
+  real="$(cd "$root" 2>/dev/null && pwd -P)" || return 1
+  dir="$real/.fclaw/tmp/$$"
   mkdir -p "$dir" || return 1
-  chmod 700 "$root/.fclaw" "$root/.fclaw/tmp" "$dir" 2>/dev/null || true
+  chmod 700 "$real/.fclaw" "$real/.fclaw/tmp" "$dir" 2>/dev/null || true
   printf '%s' "$dir"
 }
 
-# fclaw_sandbox_argv <writable_root>
+# fclaw_sandbox_argv <writable_root> [extra_writable_root]
 #
-# Prints the argv prefix that confines writes to <writable_root>, one
+# Prints the argv prefix that confines writes to <writable_root> (and an
+# optional second writable root such as a per-invocation scratch dir), one
 # argument per line, and returns 0. Returns 1 and prints nothing when no
 # mechanism is available; the caller must then refuse. Prints nothing and
 # returns 0 when the operator has opted out.
 fclaw_sandbox_argv() {
-  local root="${1:-}" profile real
+  local root="${1:-}" extra="${2:-}" profile real real_extra=""
   [ -n "$root" ] || return 1
   [ "$(fclaw_sandbox_mode)" = "on" ] || return 0
   # Both mechanisms match on the resolved path, and on macOS /tmp is a
@@ -93,31 +95,40 @@ fclaw_sandbox_argv() {
   real="$(cd "$root" 2>/dev/null && pwd -P)" || return 1
   [ -n "$real" ] || return 1
   root="$real"
+  if [ -n "$extra" ]; then
+    real_extra="$(cd "$extra" 2>/dev/null && pwd -P)" || return 1
+    [ "$real_extra" = "$root" ] && real_extra=""
+  fi
   if command -v sandbox-exec >/dev/null 2>&1; then
     # Everything is readable and runnable; writes are denied except under
-    # the workspace and the character devices a normal program needs.
-    # An fd the parent opened before exec stays writable, so the action's
-    # own stdout/stderr artifacts are unaffected.
+    # the target root, optional per-invocation scratch, and the character
+    # devices a normal program needs. An fd the parent opened before exec stays
+    # writable, so the action's own stdout/stderr artifacts are unaffected.
     # One line on purpose: the argv prefix is newline-delimited, so a
     # multi-line profile would be read back as several arguments.
     profile="(version 1) (allow default) (deny file-write*)"
     profile="$profile (allow file-write* (subpath \"$root\"))"
+    if [ -n "$real_extra" ]; then
+      profile="$profile (allow file-write* (subpath \"$real_extra\"))"
+    fi
     profile="$profile (allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/stdout\") (literal \"/dev/stderr\") (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))"
     profile="$profile (allow file-ioctl (literal \"/dev/tty\") (literal \"/dev/dtracehelper\"))"
     printf '%s\n' "sandbox-exec" "-p" "$profile"
     return 0
   fi
   if command -v bwrap >/dev/null 2>&1; then
-    # Read-only root with the workspace bound writable; /tmp stays the
-    # read-only view of the host's, exactly like macOS. No tmpfs over it:
-    # scratch already lives inside the workspace via TMPDIR, and a tmpfs
-    # mounted over /tmp hides everything the host keeps there -- including
-    # a deployment or test copy that lives under /tmp, whose own workspace
-    # bind it would shadow. --die-with-parent keeps a killed job from
-    # leaving the child behind.
-    printf '%s\n' "bwrap" "--ro-bind" "/" "/" "--bind" "$root" "$root" \
-                  "--dev" "/dev" "--proc" "/proc" \
-                  "--die-with-parent" "--"
+    # Read-only root with the target root (and optional scratch) bound writable;
+    # /tmp stays the read-only view of the host's, exactly like macOS.
+    if [ -n "$real_extra" ]; then
+      printf '%s\n' "bwrap" "--ro-bind" "/" "/" "--bind" "$root" "$root" \
+                    "--bind" "$real_extra" "$real_extra" \
+                    "--dev" "/dev" "--proc" "/proc" \
+                    "--die-with-parent" "--"
+    else
+      printf '%s\n' "bwrap" "--ro-bind" "/" "/" "--bind" "$root" "$root" \
+                    "--dev" "/dev" "--proc" "/proc" \
+                    "--die-with-parent" "--"
+    fi
     return 0
   fi
   return 1

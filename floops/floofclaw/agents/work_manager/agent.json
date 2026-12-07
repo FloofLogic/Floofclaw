@@ -9,30 +9,16 @@
     "max_repair_attempts": 2
   },
   "actions": [
-    "gcal",
-    "web_read",
-    "web_fetch",
-    "http_call",
-    "read_file",
-    "read_dir",
-    "write_file",
-    "apply_patch",
-    "rotate_file",
-    "bash",
-    "manage_codex",
-    "manage_claude",
-    "manage_hermes",
-    "counter_bump",
-    "note_add",
-    "affair_open",
-    "affair_close",
-    "defer",
-    "message",
-    "working_memory_append",
-    "work",
-    "work_complete",
-    "work_blocked"
+    "all_actions"
   ],
+  "bootstrap_actions": [
+    "action_list",
+    "work_complete",
+    "work_blocked",
+    "working_memory_append",
+    "note_add"
+  ],
+  "repair_attempts": 2,
   "listen": [
     "event"
   ]

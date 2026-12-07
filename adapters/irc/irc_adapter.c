@@ -271,31 +271,43 @@ static void sanitize_for_irc(const char *src, char *dst, size_t dst_len) {
   dst[j] = '\0';
 }
 
-/* Lifted from src/channel/irc.c:irc_format_privmsg_lines, simplified.
- * Splits text on word boundaries at IRC_PRIVMSG_MAX_CHARS and queues each
- * resulting "PRIVMSG <target> :<chunk>" line into the tx buffer. */
+/* Split multi-line text on '\n' first so bullet lists and status summaries
+ * stay separate IRC lines rather than gluing adjacent words together, then
+ * sanitize each line and wrap on word boundaries at IRC_PRIVMSG_MAX_CHARS. */
 static int queue_privmsg(IrcAdapter *a, const char *target, const char *text) {
-  char clean[IRC_LINE_MAX * 4];
-  size_t off, len;
+  const char *p;
   if (!target || !*target || !text) return -1;
-  sanitize_for_irc(text, clean, sizeof(clean));
-  len = strlen(clean);
-  if (len == 0) return 0;
-  off = 0;
-  while (off < len) {
-    char chunk[IRC_LINE_MAX];
-    size_t take = len - off;
-    if (take > IRC_PRIVMSG_MAX_CHARS) {
-      take = IRC_PRIVMSG_MAX_CHARS;
-      while (take > 1 && clean[off + take] != ' ') take--;
-      if (take == 1) take = IRC_PRIVMSG_MAX_CHARS;
-    }
-    if (take >= sizeof(chunk)) take = sizeof(chunk) - 1;
-    memcpy(chunk, clean + off, take);
-    chunk[take] = '\0';
-    if (send_linef(a, "PRIVMSG %s :%s", target, chunk) != 0) return -1;
-    off += take;
+  p = text;
+  while (*p) {
+    char raw_line[IRC_LINE_MAX * 2];
+    char clean[IRC_LINE_MAX * 2];
+    const char *nl = strchr(p, '\n');
+    size_t raw_len = nl ? (size_t)(nl - p) : strlen(p);
+    size_t off, len;
+    if (raw_len >= sizeof(raw_line)) raw_len = sizeof(raw_line) - 1;
+    memcpy(raw_line, p, raw_len);
+    raw_line[raw_len] = '\0';
+    sanitize_for_irc(raw_line, clean, sizeof(clean));
+    len = strlen(clean);
+    off = 0;
     while (off < len && clean[off] == ' ') off++;
+    while (off < len) {
+      char chunk[IRC_LINE_MAX];
+      size_t take = len - off;
+      if (take > IRC_PRIVMSG_MAX_CHARS) {
+        take = IRC_PRIVMSG_MAX_CHARS;
+        while (take > 1 && clean[off + take] != ' ') take--;
+        if (take == 1) take = IRC_PRIVMSG_MAX_CHARS;
+      }
+      if (take >= sizeof(chunk)) take = sizeof(chunk) - 1;
+      memcpy(chunk, clean + off, take);
+      chunk[take] = '\0';
+      if (send_linef(a, "PRIVMSG %s :%s", target, chunk) != 0) return -1;
+      off += take;
+      while (off < len && clean[off] == ' ') off++;
+    }
+    if (!nl) break;
+    p = nl + 1;
   }
   return 0;
 }

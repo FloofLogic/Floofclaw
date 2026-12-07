@@ -1,4 +1,5 @@
 # Discord setup
+<!-- ai-doc: category=getting-started | tasks="Build with FCLAW_ADAPTERS=discord, configure Discord Gateway token/channels, and handle media attachments" | tags="discord-setup, discord-adapter, discord-media" -->
 
 **Preconditions:** build with OpenSSL support, have permission to add a bot to
 a Discord server, and choose a server text channel. This guide never places

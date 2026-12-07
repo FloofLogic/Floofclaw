@@ -1,4 +1,5 @@
 # What is FloofClaw
+<!-- ai-doc: category=overview | tasks="Positioning pitch: multi-agent orchestration over coding workers, glass-box provider artifacts, and durable perspective" | tags="what-is-floofclaw, positioning, orchestration-pitch" -->
 
 **FloofClaw is a transparent agent orchestration runtime.** It composes
 multiple focused LLM agents together with heavy-lifting workers (Codex,
@@ -114,7 +115,7 @@ its configured worker runs as a managed operation. When managed operations
 finish, they publish an `operation_result` bus event. Another run picks up that
 event and routes it to the agent configured for operation results. That may be
 a separate result role (`floofclaw`) or the same continuing main agent
-(`openclaw`). Every result crosses an event boundary; exact durable task and
+(`assistant` / `coder`). Every result crosses an event boundary; exact durable task and
 request correlation replaces hidden same-run coupling.
 
 This uniformity makes the runtime observable, debuggable, and
@@ -123,7 +124,7 @@ managed-op, and configured result turns receive it through the existing path.
 
 ### One binary, one long-lived process, zero magic
 
-FloofClaw is one C binary (573,768 bytes for the stripped macOS arm64
+FloofClaw is one C binary (590,344 bytes for the stripped macOS arm64
 `release-small` build with Discord, IRC, Telegram, and WS; run
 `./scripts/metrics.sh` immediately after that target to reproduce it) and one
 long-lived, single-threaded gateway process with no pthreads on the hot
@@ -162,8 +163,8 @@ composes them.
 - **Read the architecture** — [architecture.md](architecture.md) for
   the technical shape, kernel, reducers, boundaries.
 - **Choose a product loop** — [the floop guide](getting-started/floops.md)
-  covers the fresh-clone `hello` default, `companion`, the durable
-  [floofclaw floop](concepts/floofclaw_floop.md), and `openclaw`.
+  covers the fresh-clone `hello` default, the flagship async
+  [floofclaw floop](concepts/floofclaw_floop.md), `assistant`, `coder`, and `watchdog`.
 - **Understand the unified result flow** —
   [the managed-operation contract](concepts/actions.md#managed-operation-contract) explains
   why every data-returning action goes through the event bus.

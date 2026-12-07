@@ -1,4 +1,5 @@
 # Floof struct definitions
+<!-- ai-doc: category=contracts | tasks="Look up canonical JSON envelope shapes across runs, jobs, tasks, artifacts, and events" | tags="struct-definitions, json-envelopes" -->
 
 This page is the short index of active FloofClaw envelopes. Detailed behavior
 lives at the owning boundary; examples here must not invent authority.

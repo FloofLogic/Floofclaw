@@ -55,6 +55,7 @@
   },
   "force_disable": [
     "web_read",
+    "web_search",
     "gcal",
     "git_github",
     "manage_codex",

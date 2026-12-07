@@ -257,7 +257,8 @@ int rt_agent_normalize_memory_compaction_output(RtContext *ctx, const RtStep *st
   }
   {
     JsonRef req;
-    if (json_ref_first_object(ctx->memory_compaction_json, &req) == 0)
+    if (ctx->memory_compaction_json &&
+        json_ref_first_object(ctx->memory_compaction_json, &req) == 0)
       (void)json_ref_object_get_string(&req, "context_id", context_id, sizeof(context_id));
   }
   if (!context_id[0]) snprintf(context_id, sizeof(context_id), "%s",

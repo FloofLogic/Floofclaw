@@ -1,0 +1,25 @@
+{
+  "id": "triage",
+  "executor": "llm",
+  "model": { "ref": "responses" },
+  "actions": [
+    "message",
+    "action_list",
+    "read_file",
+    "read_dir",
+    "bash",
+    "working_memory_append"
+  ],
+  "bootstrap_actions": [
+    "message",
+    "action_list",
+    "read_file",
+    "read_dir"
+  ],
+  "autocomplete_message_task_on_send": true,
+  "repair_attempts": 2,
+  "listen": [
+    "event",
+    "tasks"
+  ]
+}

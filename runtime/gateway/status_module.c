@@ -157,7 +157,7 @@ int fc_local_health_build_json(const RtScheduler *scheduler,
              "\"runs\":{\"active\":%d},\"jobs\":{\"active\":%d},"
              "\"build\":{\"version\":\"%s\",\"revision\":\"%s\"},"
              "\"capabilities\":[\"chat_stream\",\"resume\",\"cancel\","
-             "\"pulse\",\"usage\"]}\n",
+             "\"usage\"]}\n",
              getpid(), floop, active_runs, active_jobs,
              FCLAW_VERSION, FCLAW_BUILD_REVISION) >= (int)out_len
              ? -1 : 0;

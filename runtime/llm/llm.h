@@ -43,10 +43,27 @@ typedef struct {
 } LlmMedia;
 
 typedef struct {
+  const char *role;    /* "user" | "assistant" */
+  const char *content; /* UTF-8 text content */
+} LlmMessage;
+
+typedef struct {
   const char *text;
   const LlmMedia *media;
   size_t media_count;
+  /* Optional structured v2 fields (zero-initialized when omitted). */
+  const char *system;
+  const LlmMessage *messages;
+  size_t message_count;
+  const char *tools_json; /* compact JSON array: [{"name":...,"description":...,"args":{...}}] */
+  int allow_text_message; /* 1 when plain text reply maps to a "message" call */
 } LlmRequest;
+
+typedef enum {
+  LLM_TOOL_CALLING_AUTO = 0,   /* native on HTTP providers, prompt on mock */
+  LLM_TOOL_CALLING_NATIVE = 1, /* force native provider tools[] when request carries tools */
+  LLM_TOOL_CALLING_PROMPT = 2  /* force text-embedded prompt mode */
+} LlmToolCallingMode;
 
 typedef struct {
   char id[LLM_ID_MAX];
@@ -54,6 +71,7 @@ typedef struct {
   char model[LLM_NAME_MAX];
   char effort[LLM_ID_MAX];   /* optional provider-native reasoning control */
   int max_output_tokens;     /* 1..LLM_MAX_OUTPUT_TOKENS; defaults to 4096 */
+  LlmToolCallingMode tool_calling;
 } LlmProfile;
 
 typedef struct {
@@ -64,14 +82,14 @@ typedef struct {
   char auth_env[LLM_ID_MAX];       /* optional env-var fallback for auth */
   int rpm_limit;                   /* <= 0 blocks immediately, < 0 means unlimited */
   int daily_limit;                 /* <= 0 blocks immediately, < 0 means unlimited */
-  double daily_usd_limit;          /* 0 blocks; < 0 means no local cost cap */
+  long long daily_token_limit;     /* 0 blocks; < 0 means no local token cap */
 } LlmProvider;
 
-/* What happened to the daily-USD reservation a call made before dispatch. */
+/* What happened to the daily-token reservation a call made before dispatch. */
 typedef enum {
-  LLM_BUDGET_NONE = 0,     /* no dollar cap on the provider; nothing reserved */
+  LLM_BUDGET_NONE = 0,     /* no token cap on the provider; nothing reserved */
   LLM_BUDGET_KEPT = 1,     /* reservation stands (crash, or an ambiguous failure) */
-  LLM_BUDGET_SETTLED = 2,  /* replaced by the cost of the reported usage */
+  LLM_BUDGET_SETTLED = 2,  /* replaced by the reported input + output tokens */
   LLM_BUDGET_RELEASED = 3  /* returned: the request provably never reached the provider */
 } LlmBudgetOutcome;
 
@@ -96,9 +114,13 @@ typedef struct {
   /* Set once any transport attempt got past connection setup, so a failure
    * without it provably never reached the provider. */
   int request_dispatched;
+  /* Set when the final attempt was a definite refusal (HTTP 400, 401, 403,
+   * 404, 413, 422) and no earlier attempt ended ambiguously: the provider
+   * rejected the request without running it, so nothing was billed. */
+  int request_refused;
   LlmBudgetOutcome budget_outcome;
-  long long budget_reserved_micros;
-  long long budget_settled_micros;
+  long long budget_reserved_tokens;
+  long long budget_settled_tokens;
   char budget_day_key[16];
   int json_repair_checked;
   FjrStatus json_repair_status;
@@ -148,12 +170,19 @@ int llm_validate_profile_startup(const char *profile_id,
  * LLM_MOCK_RESPONSE (literal JSON) as the response text. */
 int llm_mock_call(const char *prompt, char *response_out, size_t response_out_len);
 
+/* Returns 1 when provider_kind supports SSE streaming, FCLAW_PROGRESS_FD is
+ * present, and FCLAW_DISABLE_LLM_STREAM is not enabled. Used by both request
+ * serialization and HTTP transport so wire body and parser never disagree. */
+int llm_http_should_stream(const char *provider_kind);
+
 /* HTTP providers. Blocking
  * libcurl easy mode — only ever runs inside an agent-job
  * subprocess, never inline in the gateway reactor. Returns 0 on success
  * with response_out filled with one JSON object; -1 on failure. */
 int llm_http_call(const LlmProfile *profile, const LlmProvider *provider,
                   const char *request_body, size_t request_body_len,
+                  int streaming,
+                  int allow_text_message,
                   /* -1 uses the configured cap; nonnegative values lower it. */
                   int retry_cap,
                   char *response_out, size_t response_out_len,

@@ -1,4 +1,5 @@
 # Durability policy
+<!-- ai-doc: category=performance | tasks="Check fsync policy, atomic temp-file replacement, torn-tail JSONL recovery, and ambiguous_completion refusal rules" | tags="durability, fsync-policy, atomic-replace, torn-tail" -->
 
 FloofClaw uses two durability contracts for runtime files.
 

@@ -1,10 +1,12 @@
 # Provider setup
+<!-- ai-doc: category=getting-started | tasks="Configure LLM providers (Gemini, OpenAI, Anthropic, OpenRouter, local servers), model profiles, auth keys, and limits" | tags="providers, llm-registry, model-profiles, gemini, openai, anthropic, openrouter" -->
 
 **Preconditions:** build with libcurl support (`make -j4`) and choose the floop
 you want to run. Keep keys in the auth store with `auth set-stdin`, or in the
 documented environment variable; never put a key in JSON or a command argument.
 
 ## How resolution works
+<!-- ai: id=provider-resolution | tasks="Trace model.ref -> model_profiles.json -> llm_registry.json -> auth store resolution" | tags="profile-resolution, llm-registry-lookup" -->
 
 Every LLM call follows one visible chain:
 
@@ -16,8 +18,54 @@ floops/<name>/agents/<agent>/agent.json  model.ref
 ```
 
 Startup resolves that chain before accepting work. A missing profile,
-provider, or key stops the command and prints its fix. The provider `kind`, not
-the documentary `protocol` field, selects the wire format.
+provider, or key stops the command and prints its fix. The provider `kind`
+selects the wire format, headers, media support, usage parser, and SSE stream
+decoder through one `LlmKind` table.
+
+All four HTTP provider families (`gemini_key`, `http` Anthropic Messages,
+`openai_chat`/`openai_compat`, and `openai_responses`) stream Server-Sent
+Events when an interactive or WebSocket progress pipe is attached. Set
+`FCLAW_DISABLE_LLM_STREAM=1` to force non-streaming responses for debugging.
+Raw wire responses (SSE or JSON) are still preserved under
+`provider_calls/NNN_raw_response.json`, and transport retries stop once any
+user-visible text delta has been emitted.
+
+## Native tool calling and structured prompts
+<!-- ai: id=provider-native-tools | tasks="Configure profile tool_calling mode (auto, native, prompt), prompt caching, and native tool normalization across providers" | tags="native-tools, tool-calling, prompt-caching" -->
+
+HTTP providers send structured v2 requests (`NNN_<step>.llm_request.json`
+written beside the flat `NNN_<step>.input.json`) with separate `system`
+instructions, multi-turn `messages[]`, and provider-native tool definitions:
+
+- **Anthropic (`http`):** sends `system` and the final tool definition with
+  `cache_control: {"type": "ephemeral"}`, maps `args_schema` to `input_schema`,
+  and reads `tool_use` content blocks (both non-streaming and SSE).
+- **OpenAI Chat / Compat (`openai_chat`, `openai_compat`):** sends a leading
+  `system` message and `tools: [{"type":"function","function":...}]`, reading
+  `tool_calls` (both non-streaming and SSE).
+- **OpenAI Responses (`openai_responses`):** sends `instructions`, flat
+  `tools: [{"type":"function",...}]`, and `input[]`, reading `function_call`
+  output items and SSE deltas.
+- **Gemini (`gemini_key`):** sends `systemInstruction`, maps `"assistant"` to
+  `"model"` in `contents[]`, recursively strips `additionalProperties` and
+  `$schema` inside `functionDeclarations`, omits `responseMimeType` when tools
+  are active, and reads `functionCall` parts.
+
+Dotted internal calls (`task.update`) map to wire-safe `task_update` and back
+on extraction. Extracted native tool calls normalize into the same canonical
+`{"calls":[...]}` intent envelope; when a model replies with plain assistant
+text and the agent permits messaging, the runtime streams those deltas live and
+normalizes the reply into a `message` call. Multi-turn output repair appends
+`[assistant, user]` turns to `messages[]` while keeping `system` and `tools`
+byte-identical for prefix caching.
+
+A profile in `config/model_profiles.json` may set optional `"tool_calling"`:
+
+- `"auto"` (default) — sends native tools on HTTP providers when the agent
+  exposes tools, and falls back cleanly otherwise.
+- `"native"` — forces structured native tool calling on HTTP providers.
+- `"prompt"` — disables native tool schemas and sends the flat rendered prompt
+  text (useful for local or legacy models without function-calling support).
 
 To try any recipe with the one-agent starter, change the `hello` profile in
 `config/model_profiles.json`, then run:
@@ -32,6 +80,7 @@ two-file switch for `hello`; for a multi-agent floop, update each LLM agent
 that should share the new profile.
 
 ## Gemini
+<!-- ai: id=provider-gemini | tasks="Configure Gemini API key, thinkingConfig effort settings, and Gemini model profiles" | tags="gemini-key, gemini-setup" -->
 
 To use Gemini, store the key without putting it in shell history:
 
@@ -55,57 +104,54 @@ use the `gemini_key` provider. A minimal profile is:
 The provider's optional local limits live in `config/llm_registry.json`:
 
 ```json
-"limits": { "rpm": 15, "daily": 500, "daily_usd": 5.00 }
+"limits": { "rpm": 15, "daily": 500, "daily_tokens": 2000000 }
 ```
 
 Omit a limit for no local cap; `0` deliberately blocks calls. These are local
-guardrails, not a claim about the account's server-side quota. `daily_usd`
-uses the dated USD-per-million-token assumptions in `config/pricing.json`
-(`input`, `cached_input`, `output`, and, where a provider bills cache writes
-separately, `cache_creation_input`).
+guardrails, not a claim about the account's server-side quota. `daily_tokens`
+caps a provider's input plus output tokens per local day. FloofClaw records
+token facts and never prices them: convert a dollar budget to tokens at your
+own rate, and use Tokenwatch (`app/tokenwatch/`) for cost estimates. The
+retired `daily_usd` key is refused at load, naming `daily_tokens`, so a
+configured cap can never silently become no cap.
 
 Before dispatch, the runtime reserves a ceiling for the request: one token
-per byte of text plus a serializer allowance, the table's
-`media_input_tokens_per_item` for each attached media item, and the
-profile's full `max_output_tokens`. The reservation is written under a lock
-before any network request, so a crash mid-call leaves it charged to the
-day. Once the call's outcome is known, the ledger is corrected:
+per byte of text plus a 1,024-token serializer allowance, 8,192 tokens for
+each attached media item, and the profile's full `max_output_tokens`. The
+reservation is written under a lock before any network request, so a crash
+mid-call leaves it charged to the day. Once the call's outcome is known, the
+ledger is corrected:
 
-- A response that reports usage replaces the ceiling with the priced actual
-  cost, so ordinary work spends the cap at the provider's rate rather than
-  the ceiling's.
+- A response that reports usage replaces the ceiling with the reported
+  `input_tokens + output_tokens`, so ordinary work spends the cap at the
+  provider's count rather than the ceiling's.
 - A failure before any request byte left the process (DNS, connection
   refused, TLS setup, a request the runtime could not build) returns the
   reservation in full. The call-count limits still charge the attempt.
-- Anything else — a timeout, a reset mid-transfer, any HTTP error status —
-  keeps the ceiling, because the provider may have billed the request.
+- A definite refusal — HTTP 400, 401, 403, 404, 413, or 422 on the final
+  attempt, with no earlier attempt ending ambiguously — also returns the
+  reservation: the provider rejected the request without running it.
+- Anything else — a timeout, a reset mid-transfer, HTTP 408, 429, or 5xx —
+  keeps the ceiling, because the provider may have consumed the request.
 
 Each `provider_calls/NNN_meta.json` records `budget_outcome` (`settled`,
-`released`, `kept`, or `none`), `budget_reserved_usd`, and
-`budget_settled_usd`. A floop `retry_attempts` re-issue is its own call with
-its own reservation and settlement.
+`released`, `kept`, or `none`), `budget_reserved_tokens`, and
+`budget_settled_tokens`. A floop `retry_attempts` re-issue is its own call
+with its own reservation and settlement. A blocked call sends no network
+request; its raw provider artifact is `provider_budget_exceeded` with reason
+`daily_tokens`, the cap, the tokens already reserved, and the request's
+ceiling.
 
-Media is admitted under a cap only because the table bounds it:
-`media_input_tokens_per_item` (8,192 in the shipped table) exceeds the
-largest single image on every listed provider, and settlement then charges
-the reported usage. A multi-page document, audio, or video can cost more
-than the allowance; settlement still records the true cost, so one such
-turn can overshoot the cap by the difference. Remove the field from a
-maintained table to refuse media under a cap instead.
-
-Requests the table cannot price fail closed while a cap is set, and the raw
-provider artifact names why as `provider_budget_exceeded`:
-`daily_usd_unpriced` for an unlisted provider/model,
-`daily_usd_unpriced_media` for media when the table carries no allowance,
-and `daily_usd_pricing_unavailable` when the table itself is missing or
-malformed (also reported on stderr with the path). No network request is
-sent in any of those cases.
+The 8,192-token media allowance exceeds the largest single image on the
+supported providers. A multi-page document, audio, or video can use more;
+settlement still records the true count, so one such turn can overshoot the
+cap by the difference.
 
 The day and minute windows follow the local clock and only roll forward: a
 clock stepped backwards keeps counting against the window it already opened.
 The usage ledger stores every provider's `input_tokens` as the whole prompt
 (cached parts included, with `provider_cached_input_tokens` and
-`provider_cache_creation_input_tokens` as the priced subsets) and
+`provider_cache_creation_input_tokens` as reported subsets) and
 `output_tokens` as every billed output token, provider-reported thinking
 included.
 
@@ -119,6 +165,7 @@ without `effort` omit `thinkingConfig` and keep the provider default. See
 [Executors and model profiles](../concepts/executors.md#model-effort).
 
 ## OpenAI
+<!-- ai: id=provider-openai | tasks="Configure OpenAI chat completions and responses endpoints with API key auth" | tags="openai-key, openai-responses" -->
 
 The official OpenAI chat-completions route uses the `openai_chat` transport
 and a Bearer token:
@@ -127,15 +174,14 @@ and a Bearer token:
 ./bin/fclaw auth set-stdin -h openai_key
 ```
 
-Add this profile block to `config/model_profiles.json`, replacing the model
-placeholder with an ID available to your account:
+The committed `openai_chat` profile is ready to select (replace the model ID
+with one available to your account if needed):
 
 ```json
 {
   "id": "openai_chat",
   "provider": "openai_key",
-  "model": "YOUR_OPENAI_MODEL_ID",
-  "max_output_tokens": 4096
+  "model": "gpt-5.4"
 }
 ```
 
@@ -153,6 +199,7 @@ provider remains the authority on supported values. See
 [Executors and model profiles](../concepts/executors.md#model-effort).
 
 ## Anthropic
+<!-- ai: id=provider-anthropic | tasks="Configure Anthropic Messages API provider and effort output_config" | tags="anthropic-key, claude-api" -->
 
 Anthropic uses the native Messages request shape, `x-api-key`, and the
 required `anthropic-version` header:
@@ -182,6 +229,7 @@ and `max`; unsupported values fail before dispatch. Omit it for the model
 default. This control does not require an Anthropic beta header.
 
 ## OpenRouter
+<!-- ai: id=provider-openrouter | tasks="Configure OpenRouter chat/responses endpoints and provider rate/budget limits" | tags="openrouter-key, openrouter-setup" -->
 
 One OpenRouter key can access many models, including models OpenRouter marks
 free. Store it or use the registry's `OPENROUTER_API_KEY` fallback:
@@ -190,8 +238,8 @@ free. Store it or use the registry's `OPENROUTER_API_KEY` fallback:
 ./bin/fclaw auth set-stdin -h openrouter_key
 ```
 
-The committed profiles include chat-completions and Responses examples. A
-chat-completions profile has this shape:
+The committed registry ships `openrouter_chat` and `openrouter_responses`
+providers. Add a profile pointing at either provider:
 
 ```json
 {
@@ -205,6 +253,7 @@ Model availability and free-tier limits belong to OpenRouter and can change;
 replace the model id with one currently available to your account.
 
 ## Local OpenAI-compatible servers
+<!-- ai: id=provider-local | tasks="Connect LM Studio, Ollama, vLLM, or LiteLLM local loopback OpenAI-compatible endpoints" | tags="local-llm, ollama, vllm, lmstudio, litellm" -->
 
 Ollama, vLLM, LM Studio, and similar servers use the same profile shape. The
 committed registry supplies these loopback examples:
@@ -266,6 +315,7 @@ auth-store entry. Set only the environment variable in the gateway
 environment; do not write its value into the registry.
 
 ## What is not implemented
+<!-- ai: id=provider-unsupported | tasks="Check unsupported provider transports such as OAuth browser flows" | tags="unsupported-providers, oauth-not-implemented" -->
 
 The registry provider `openai_oauth` (kind `openai_codex_oauth`) and provider
 `anthropic_oauth` (also kind `anthropic_oauth`) are marked `unsupported`
@@ -275,6 +325,7 @@ Use `openai_key`, `anthropic`, or the managed Codex/Claude worker actions
 instead.
 
 ## Verify and inspect
+<!-- ai: id=provider-verify | tasks="Verify provider calls via live-smoke, provider_calls artifacts, and fclaw usage" | tags="provider-verify, live-smoke" -->
 
 After a successful call, inspect the selected provider and wire artifacts:
 

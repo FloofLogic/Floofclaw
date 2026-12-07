@@ -474,8 +474,9 @@ static int validate_pending_action(RtRun *r, RtPendingAction *p,
                  "Working-memory sidecars require the exact bound task and no semantic work revision.",
                  "[]", p->sig) == 0 ? -1 : -2;
     }
-  } else if ((meta && meta->bind_task_open_work) || p->work_rev > 0 ||
-             def->work_terminal) {
+  } else if ((meta && meta->bind_task_open_work &&
+              !(p->policy_state == RT_POLICY_ALLOWED && !p->task_id[0])) ||
+             p->work_rev > 0 || def->work_terminal) {
     char task_json[RT_XL];
     if (!meta || !meta->bind_task_open_work || p->work_rev <= 0 ||
         !p->task_id[0]) {
@@ -539,6 +540,21 @@ static int launch_action_job(RtRun *r, const char *rid, const char *args,
   (void)args;
   eff_args = (r->pending_actions[idx].args_json && r->pending_actions[idx].args_json[0])
            ? r->pending_actions[idx].args_json : "{}";
+  /* Generic pre-execution policy gate: never runs before argument validation
+   * and never runs after action_started. Fail-closed when unconfigured. */
+  if (def->require_approval &&
+      r->pending_actions[idx].policy_state == RT_POLICY_UNCHECKED &&
+      strcmp(r->pending_actions[idx].source_agent, "action_cli") != 0) {
+    if (!r->scheduler->actions.policy_gate_arg[0]) {
+      return rt_action_emit_rejected(
+                 r, rid, def->id, r->pending_actions[idx].task_id,
+                 "policy_unconfigured",
+                 "Action requires policy approval, but no policy.gate is configured.",
+                 "[]", r->pending_actions[idx].sig) == 0 ? 0 : -1;
+    }
+    return rt_action_policy_gate_launch(
+        r, &r->pending_actions[idx], def, eff_args, runner);
+  }
   if (def->exec_kind == RT_ACTION_EXEC_RUNTIME)
     return rt_action_runtime_complete(r, rid, def, r->pending_actions[idx].task_id, eff_args);
   return rt_action_subprocess_launch(r, rid, def, r->pending_actions[idx].task_id, eff_args, runner);
@@ -566,6 +582,116 @@ int rt_action_runner_launch(RtRun *r, const char *rid, const char *action,
   return launch_action_job(r, rid, args, runner);
 }
 
+static int emit_policy_decision_event(RtRun *r, const RtPendingAction *p,
+                                      const char *decision_id,
+                                      const char *decision,
+                                      const char *reason) {
+  char edec[RT_MED], erid[RT_MED], eact[RT_MED], edecision[RT_MED], ereason[RT_LARGE];
+  char payload[RT_LARGE * 2];
+  if (json_escape(decision_id ? decision_id : "", edec, sizeof(edec)) != 0 ||
+      json_escape(p->request_id, erid, sizeof(erid)) != 0 ||
+      json_escape(p->action, eact, sizeof(eact)) != 0 ||
+      json_escape(decision ? decision : "error", edecision, sizeof(edecision)) != 0 ||
+      json_escape(reason ? reason : "", ereason, sizeof(ereason)) != 0)
+    return -1;
+  return rt_append_event_format(
+      &r->ctx, "policy_decision", "policy_gate", payload, sizeof(payload), 0,
+      "{\"decision_id\":\"%s\",\"request_id\":\"%s\",\"action\":\"%s\","
+      "\"decision\":\"%s\",\"reason\":\"%s\"}",
+      edec, erid, eact, edecision, ereason);
+}
+
+static int complete_policy_gate_job(RtRun *r, RtPendingAction *p, RtJob *job) {
+  char *output = NULL;
+  char decision[RT_SMALL] = "", reason[RT_MED] = "";
+  char dec_id[RT_SMALL] = "", token[RT_OPERATION_TOKEN_HEX + 1] = "";
+  int ok, valid = 0;
+  JsonRef root;
+  snprintf(dec_id, sizeof(dec_id), "%s", r->policy_pending_id);
+  snprintf(token, sizeof(token), "%s", r->policy_pending_token);
+  r->policy_pending_id[0] = '\0';
+  r->policy_pending_token[0] = '\0';
+  ok = job->state == JOB_FINISHED && !job->killed_for_timeout &&
+       !job->killed_for_output_limit;
+  if (ok && fs_read_text(job->out_path, &output, FS_READ_TEXT_DEFAULT_CAP) == 0 &&
+      output && json_ref_first_object(output, &root) == 0 &&
+      json_ref_object_get_string(&root, "decision", decision, sizeof(decision)) == 0) {
+    (void)json_ref_object_get_string(&root, "reason", reason, sizeof(reason));
+    if (strcmp(decision, "allow") == 0 || strcmp(decision, "deny") == 0 ||
+        strcmp(decision, "defer") == 0)
+      valid = 1;
+  }
+  fc_xfree(output);
+  if (!ok || !valid) {
+    const char *msg = job->killed_for_timeout
+                          ? "Policy gate timed out; failing closed."
+                          : (!ok ? "Policy gate exited with an error; failing closed."
+                                 : "Policy gate returned invalid verdict JSON; failing closed.");
+    p->policy_state = RT_POLICY_UNCHECKED;
+    (void)emit_policy_decision_event(r, p, dec_id, "error", msg);
+    return rt_action_emit_rejected(
+        r, p->request_id, p->action, p->task_id,
+        "policy_gate_error", msg, "[]", p->sig);
+  }
+  if (strcmp(decision, "allow") == 0) {
+    (void)emit_policy_decision_event(r, p, dec_id, "allow", reason);
+    p->policy_state = RT_POLICY_ALLOWED;
+    return 0;
+  }
+  if (strcmp(decision, "deny") == 0) {
+    const char *msg = reason[0] ? reason : "Action denied by policy gate.";
+    p->policy_state = RT_POLICY_UNCHECKED;
+    (void)emit_policy_decision_event(r, p, dec_id, "deny", msg);
+    return rt_action_emit_rejected(
+        r, p->request_id, p->action, p->task_id,
+        "policy_denied", msg, "[]", p->sig);
+  }
+  /* decision == "defer": freeze exact validated action + args and release
+   * the active run slot immediately so external sign-off never wedges capacity. */
+  {
+    RtPolicySnapshot *snap = (RtPolicySnapshot *)fc_xcalloc(1, sizeof(*snap));
+    char msg[RT_LARGE];
+    int saved = -1;
+    if (snap) {
+      snprintf(snap->decision_id, sizeof(snap->decision_id), "%s", dec_id);
+      snprintf(snap->status, sizeof(snap->status), "pending");
+      snprintf(snap->action, sizeof(snap->action), "%s", p->action);
+      snprintf(snap->args_json, sizeof(snap->args_json), "%s",
+               p->args_json && p->args_json[0] ? p->args_json : "{}");
+      snprintf(snap->source_agent, sizeof(snap->source_agent), "%s", p->source_agent);
+      snprintf(snap->request_id, sizeof(snap->request_id), "%s", p->request_id);
+      snprintf(snap->run_id, sizeof(snap->run_id), "%s", r->ctx.run_id);
+      snprintf(snap->context_id, sizeof(snap->context_id), "%s", r->ctx.context_id);
+      snprintf(snap->channel, sizeof(snap->channel), "%s", r->ctx.origin_channel);
+      snprintf(snap->adapter_id, sizeof(snap->adapter_id), "%s", r->ctx.origin_adapter_id);
+      snprintf(snap->origin_event_id, sizeof(snap->origin_event_id), "%s", r->ctx.origin_event_id);
+      snprintf(snap->ref_json, sizeof(snap->ref_json), "%s", r->ctx.origin_ref_json);
+      snprintf(snap->task_id, sizeof(snap->task_id), "%s", p->task_id);
+      snap->work_rev = p->work_rev;
+      snprintf(snap->trigger_event_id, sizeof(snap->trigger_event_id), "%s", p->trigger_event_id);
+      snprintf(snap->reason, sizeof(snap->reason), "%s", reason);
+      saved = rt_policy_save_pending(snap, token);
+      fc_xfree(snap);
+    }
+    p->policy_state = RT_POLICY_UNCHECKED;
+    if (saved != 0) {
+      (void)emit_policy_decision_event(r, p, dec_id, "error", "policy pending store full");
+      return rt_action_emit_rejected(
+          r, p->request_id, p->action, p->task_id, "policy_store_full",
+          "Deferred policy store is full; resolve pending decisions first.",
+          "[]", p->sig);
+    }
+    (void)emit_policy_decision_event(r, p, dec_id, "defer", reason);
+    (void)rt_narrate("policy deferred: %s for %s (%s)", dec_id, p->action,
+                     reason[0] ? reason : "awaiting external decision");
+    snprintf(msg, sizeof(msg), "Action deferred by policy (%s)%s%s",
+             dec_id, reason[0] ? ": " : "", reason);
+    return rt_action_emit_rejected(
+        r, p->request_id, p->action, p->task_id,
+        "policy_deferred", msg, "[]", p->sig);
+  }
+}
+
 int rt_action_runner_complete_job(RtRun *r, RtJob *job) {
   const char *rid = job->request_id[0] ? job->request_id : r->wait_request_id;
   const char *action = r->wait_action;
@@ -577,6 +703,8 @@ int rt_action_runner_complete_job(RtRun *r, RtJob *job) {
   int emit_rc = 0;
   int idx = rt_action_runner_pending_index(r, rid);
   const char *task_id = idx >= 0 ? r->pending_actions[idx].task_id : "";
+  if (idx >= 0 && r->pending_actions[idx].policy_state == RT_POLICY_GATE_RUNNING)
+    return complete_policy_gate_job(r, &r->pending_actions[idx], job);
   if ((!action || !*action) && idx >= 0) action = r->pending_actions[idx].action;
   if (!action || !*action) action = "unknown";
   ok = job->state == JOB_FINISHED && !job->killed_for_timeout &&

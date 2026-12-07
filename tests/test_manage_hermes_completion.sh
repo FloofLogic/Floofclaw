@@ -109,9 +109,9 @@ EOF
 
 # ---- completion half -------------------------------------------------
 export LLM_MOCK_RESPONSE_PATHS="$PWD/workspace/fixtures/hermes_start.json:$PWD/workspace/fixtures/hermes_done_reply.json"
-./bin/fclaw gateway start -a --floop openclaw >/dev/null
+./bin/fclaw gateway start -a --floop assistant >/dev/null
 gateway_running=1
-out="$(./bin/fclaw run --floop openclaw --text 'run the hermes fixture')"
+out="$(./bin/fclaw run --floop assistant --text 'run the hermes fixture')"
 printf '%s\n' "$out"
 grep -q 'HERMES_DONE_REPLY' <<<"$out"
 stop_gateway
@@ -138,9 +138,9 @@ open(p, "a").write("\n")
 PY
 
 export LLM_MOCK_RESPONSE_PATHS="$PWD/workspace/fixtures/hermes_start.json:$PWD/workspace/fixtures/hermes_timeout_reply.json"
-./bin/fclaw gateway start -a --floop openclaw >/dev/null
+./bin/fclaw gateway start -a --floop assistant >/dev/null
 gateway_running=1
-out="$(./bin/fclaw run --floop openclaw --text 'run the stuck hermes fixture')"
+out="$(./bin/fclaw run --floop assistant --text 'run the stuck hermes fixture')"
 printf '%s\n' "$out"
 grep -q 'HERMES_TIMEOUT_REPLY' <<<"$out"
 stop_gateway

@@ -1,4 +1,5 @@
 # RSS + disk baseline
+<!-- ai-doc: category=performance | tasks="Run scripts/rss_soak.sh ad-hoc memory and workspace disk sampling reference" | tags="rss-baseline, rss-soak" -->
 
 **Status: ad-hoc sampler; no formal soak gate.**
 

@@ -8,8 +8,10 @@
  * child exited. */
 
 #include "action_internal.h"
+#include "support/heap_guard.h"
 #include "support/json.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -73,8 +75,12 @@ static int emit_start_failure(RtRun *r, const char *rid,
 int rt_action_subprocess_launch(RtRun *r, const char *rid, const RtActionDef *def,
                                const char *task_id, const char *args,
                                RtJobRunner *runner) {
-  char body_path_esc[PATH_MAX * 2], input[RT_LARGE * 2];
+  char body_path_esc[PATH_MAX * 2];
+  char *input = NULL;
+  size_t input_cap;
   char exec_path[PATH_MAX], workspace_root[PATH_MAX];
+  char working_memory[RT_TASK_WORKING_MEMORY_MAX] = "";
+  char *wm_esc = NULL;
   RtActionCallPaths paths;
   RtJob *job = NULL;
   uint64_t deadline;
@@ -89,19 +95,48 @@ int rt_action_subprocess_launch(RtRun *r, const char *rid, const RtActionDef *de
         r, rid, def, task_id, "action_workspace_invalid",
         "action workspace root could not be resolved");
   if (json_escape(paths.body_rel_path, body_path_esc, sizeof(body_path_esc)) != 0) body_path_esc[0] = '\0';
-  snprintf(input, sizeof(input),
+  if (def->managed_operation && task_id && *task_id)
+    (void)rt_task_working_memory_of(task_id, working_memory, sizeof(working_memory));
+  if (working_memory[0]) {
+    size_t wm_cap = strlen(working_memory) * 6U + 1U;
+    wm_esc = (char *)fc_xmalloc(wm_cap);
+    if (!wm_esc || json_escape(working_memory, wm_esc, wm_cap) != 0) {
+      fc_xfree(wm_esc);
+      return emit_start_failure(
+          r, rid, def, task_id, "action_input_write_failed",
+          "action working_memory could not be encoded");
+    }
+  }
+  input_cap = RT_LARGE * 2U + (args ? strlen(args) : 2U) +
+              (wm_esc ? strlen(wm_esc) + 32U : 0U);
+  input = (char *)fc_xmalloc(input_cap);
+  if (!input) {
+    fc_xfree(wm_esc);
+    return emit_start_failure(
+        r, rid, def, task_id, "action_input_write_failed",
+        "action input envelope allocation failed");
+  }
+  snprintf(input, input_cap,
            "{\"request_id\":\"%s\",\"action\":\"%s\",\"args\":%s,\"run_id\":\"%s\","
+           "%s%s%s"
            "%s%s%s"
            "\"call_id\":\"%s\",\"artifacts\":{\"body\":\"%s\"}}\n",
            rid, def->id, args && args[0] ? args : "{}", r->ctx.run_id,
            task_id && *task_id ? "\"task_id\":\"" : "",
            task_id && *task_id ? task_id : "",
            task_id && *task_id ? "\"," : "",
+           wm_esc ? "\"task_working_memory\":\"" : "",
+           wm_esc ? wm_esc : "",
+           wm_esc ? "\"," : "",
            paths.call_id, body_path_esc);
-  if (fs_write_text_atomic(paths.in_path, input) != 0)
+  fc_xfree(wm_esc);
+  if (fs_write_text_atomic(paths.in_path, input) != 0) {
+    fc_xfree(input);
     return emit_start_failure(
         r, rid, def, task_id, "action_input_write_failed",
         "action input artifact could not be written");
+  }
+  fc_xfree(input);
   snprintf(exec_path, sizeof(exec_path), "%s/%s", def->dir, def->exec_arg);
   deadline = fc_now_ms() + (def->timeout_ms > 0 ? (uint64_t)def->timeout_ms : RT_ACTION_TIMEOUT_MS_DEFAULT);
   if (access(exec_path, R_OK) != 0) {
@@ -139,11 +174,13 @@ int rt_action_subprocess_launch(RtRun *r, const char *rid, const RtActionDef *de
      * receive the completion capability and the callback binary through
      * the child environment — never through argv, the persisted stdin
      * envelope, or model-authored args. */
-    char cfg_buf[RT_ACTION_CONFIG_MAX][RT_MED];
-    char op_env_buf[4][RT_MED];
+    char cfg_buf[RT_ACTION_CONFIG_MAX][PATH_MAX + 64];
+    char op_env_buf[5][PATH_MAX + 64];
     char timeout_env[RT_MED];
-    char *cfg_env[RT_ACTION_CONFIG_MAX + 6];
-    int cfg_n = rt_action_resolve_config(def, cfg_buf, sizeof(cfg_buf[0]));
+    char *cfg_env[RT_ACTION_CONFIG_MAX + 7];
+    int cfg_n = rt_action_resolve_config_cached(
+        r && r->scheduler ? &r->scheduler->actions : NULL,
+        def, &cfg_buf[0][0], sizeof(cfg_buf[0]));
     int ci, env_n = 0;
     if (cfg_n < 0) {
       char error[RT_LARGE];
@@ -170,25 +207,51 @@ int rt_action_subprocess_launch(RtRun *r, const char *rid, const RtActionDef *de
     if (def->managed_operation) {
       int pidx = rt_action_runner_pending_index(r, rid);
       char runtime_root[PATH_MAX] = "";
+      char exe_abs[PATH_MAX] = "";
+      const char *exe = rt_exe_path();
       const RtPendingAction *p = pidx >= 0 ? &r->pending_actions[pidx] : NULL;
       (void)getcwd(runtime_root, sizeof(runtime_root));
+      if (exe && *exe) {
+        if (!realpath(exe, exe_abs)) {
+          if (exe[0] == '/')
+            snprintf(exe_abs, sizeof(exe_abs), "%s", exe);
+          else if (runtime_root[0])
+            snprintf(exe_abs, sizeof(exe_abs), "%s/%s", runtime_root, exe);
+          else
+            snprintf(exe_abs, sizeof(exe_abs), "%s", exe);
+        }
+      }
+      if (runtime_root[0] &&
+          snprintf(op_env_buf[2], sizeof(op_env_buf[2]),
+                   "FCLAW_ACTION_ROOT=%s", runtime_root) <
+              (int)sizeof(op_env_buf[2])) {
+        cfg_env[env_n++] = op_env_buf[2];
+      }
+      if (exe_abs[0] &&
+          snprintf(op_env_buf[3], sizeof(op_env_buf[3]),
+                   "FCLAW_BIN=%s", exe_abs) <
+              (int)sizeof(op_env_buf[3])) {
+        cfg_env[env_n++] = op_env_buf[3];
+      }
       if (p && p->op_id[0] &&
           snprintf(op_env_buf[0], sizeof(op_env_buf[0]),
                    "FCLAW_OPERATION_ID=%s", p->op_id) <
               (int)sizeof(op_env_buf[0]) &&
           snprintf(op_env_buf[1], sizeof(op_env_buf[1]),
                    "FCLAW_COMPLETION_TOKEN=%s", p->op_token) <
-              (int)sizeof(op_env_buf[1]) &&
-          snprintf(op_env_buf[2], sizeof(op_env_buf[2]),
-                   "FCLAW_ACTION_ROOT=%s", runtime_root) <
-              (int)sizeof(op_env_buf[2]) &&
-          snprintf(op_env_buf[3], sizeof(op_env_buf[3]),
-                   "FCLAW_BIN=%s", rt_exe_path()) <
-              (int)sizeof(op_env_buf[3])) {
+              (int)sizeof(op_env_buf[1])) {
         cfg_env[env_n++] = op_env_buf[0];
         cfg_env[env_n++] = op_env_buf[1];
-        cfg_env[env_n++] = op_env_buf[2];
-        cfg_env[env_n++] = op_env_buf[3];
+      }
+      {
+        const char *bound_tid = (p && p->task_id[0]) ? p->task_id
+                                                     : (task_id ? task_id : "");
+        if (bound_tid[0] &&
+            snprintf(op_env_buf[4], sizeof(op_env_buf[4]),
+                     "FCLAW_BOUND_TASK_ID=%s", bound_tid) <
+                (int)sizeof(op_env_buf[4])) {
+          cfg_env[env_n++] = op_env_buf[4];
+        }
       }
     }
     cfg_env[env_n] = NULL;
@@ -208,5 +271,132 @@ int rt_action_subprocess_launch(RtRun *r, const char *rid, const RtActionDef *de
           r, rid, def, task_id, "action_start_failed",
           "action process could not be started");
   }
+  return 0;
+}
+
+int rt_action_policy_gate_launch(RtRun *r, RtPendingAction *p,
+                                 const RtActionDef *def, const char *args,
+                                 RtJobRunner *runner) {
+  char in_path[PATH_MAX], out_path[PATH_MAX], err_path[PATH_MAX];
+  char workspace_root[PATH_MAX], runtime_root[PATH_MAX] = "", exe_abs[PATH_MAX] = "";
+  char erid[RT_MED], erun[RT_MED], efloop[RT_MED], ectx[RT_LARGE];
+  char esrc[RT_MED], etask[RT_MED], eact[RT_MED], edec[RT_MED];
+  char env_buf[5][PATH_MAX + 64];
+  char *env_extra[6];
+  char *argv_buf[3];
+  char *input = NULL;
+  size_t input_cap;
+  int env_n = 0, seq = 1;
+  RtJob *job = NULL;
+  uint64_t deadline;
+  const RtActionRegistry *reg;
+  const char *exe;
+  if (!r || !r->scheduler || !p || !def || !runner) return -1;
+  if (rt_jobrunner_count_active(runner, JOB_ACTION) > 0) return 1;
+  reg = &r->scheduler->actions;
+  if (!reg->policy_gate_arg[0]) return -1;
+  if (workspace_root_from_run_dir(r->ctx.run_dir, workspace_root,
+                                  sizeof(workspace_root)) != 0)
+    return -1;
+  while (seq < 1000) {
+    snprintf(in_path, sizeof(in_path), "%s/action_calls/%03d_%s.policy.input.json",
+             r->ctx.run_dir, seq, p->request_id);
+    if (!fs_file_exists(in_path)) break;
+    seq++;
+  }
+  snprintf(out_path, sizeof(out_path), "%s/action_calls/%03d_%s.policy.output.json",
+           r->ctx.run_dir, seq, p->request_id);
+  snprintf(err_path, sizeof(err_path), "%s/action_calls/%03d_%s.policy.stderr",
+           r->ctx.run_dir, seq, p->request_id);
+  snprintf(r->policy_pending_id, sizeof(r->policy_pending_id), "pol_%s", p->request_id);
+  if (rt_operation_generate_token(r->policy_pending_token,
+                                  sizeof(r->policy_pending_token)) != 0)
+    return -1;
+  if (json_escape(r->policy_pending_id, edec, sizeof(edec)) != 0 ||
+      json_escape(p->request_id, erid, sizeof(erid)) != 0 ||
+      json_escape(r->ctx.run_id, erun, sizeof(erun)) != 0 ||
+      json_escape(r->scheduler->loop_name, efloop, sizeof(efloop)) != 0 ||
+      json_escape(r->ctx.context_id, ectx, sizeof(ectx)) != 0 ||
+      json_escape(p->source_agent, esrc, sizeof(esrc)) != 0 ||
+      json_escape(p->task_id, etask, sizeof(etask)) != 0 ||
+      json_escape(def->id, eact, sizeof(eact)) != 0)
+    return -1;
+  input_cap = RT_LARGE * 2U + (args ? strlen(args) : 2U);
+  input = (char *)fc_xmalloc(input_cap);
+  if (!input) return -1;
+  if (snprintf(input, input_cap,
+               "{\"decision_id\":\"%s\",\"request_id\":\"%s\",\"run_id\":\"%s\","
+               "\"floop\":\"%s\",\"context_id\":\"%s\",\"source_agent\":\"%s\","
+               "\"task_id\":\"%s\",\"action\":\"%s\",\"outside_world\":%s,"
+               "\"args\":%s}\n",
+               edec, erid, erun, efloop, ectx, esrc, etask, eact,
+               def->outside_world ? "true" : "false",
+               args && args[0] ? args : "{}") >= (int)input_cap ||
+      fs_write_text_atomic(in_path, input) != 0) {
+    fc_xfree(input);
+    return -1;
+  }
+  fc_xfree(input);
+
+  (void)getcwd(runtime_root, sizeof(runtime_root));
+  exe = rt_exe_path();
+  if (exe && *exe) {
+    if (!realpath(exe, exe_abs)) {
+      if (exe[0] == '/') snprintf(exe_abs, sizeof(exe_abs), "%s", exe);
+      else if (runtime_root[0]) snprintf(exe_abs, sizeof(exe_abs), "%s/%s", runtime_root, exe);
+      else snprintf(exe_abs, sizeof(exe_abs), "%s", exe);
+    }
+  }
+  if (snprintf(env_buf[0], sizeof(env_buf[0]), "FCLAW_POLICY_DECISION_ID=%s",
+               r->policy_pending_id) < (int)sizeof(env_buf[0]))
+    env_extra[env_n++] = env_buf[0];
+  if (snprintf(env_buf[1], sizeof(env_buf[1]), "FCLAW_POLICY_TOKEN=%s",
+               r->policy_pending_token) < (int)sizeof(env_buf[1]))
+    env_extra[env_n++] = env_buf[1];
+  if (runtime_root[0] &&
+      snprintf(env_buf[2], sizeof(env_buf[2]), "FCLAW_ACTION_ROOT=%s",
+               runtime_root) < (int)sizeof(env_buf[2]))
+    env_extra[env_n++] = env_buf[2];
+  if (exe_abs[0] &&
+      snprintf(env_buf[3], sizeof(env_buf[3]), "FCLAW_BIN=%s",
+               exe_abs) < (int)sizeof(env_buf[3]))
+    env_extra[env_n++] = env_buf[3];
+  if (p->task_id[0] &&
+      snprintf(env_buf[4], sizeof(env_buf[4]), "FCLAW_BOUND_TASK_ID=%s",
+               p->task_id) < (int)sizeof(env_buf[4]))
+    env_extra[env_n++] = env_buf[4];
+  env_extra[env_n] = NULL;
+
+  if (reg->policy_gate_argv0[0]) {
+    argv_buf[0] = (char *)reg->policy_gate_argv0;
+    argv_buf[1] = (char *)reg->policy_gate_arg;
+    argv_buf[2] = NULL;
+  } else {
+    argv_buf[0] = (char *)reg->policy_gate_arg;
+    argv_buf[1] = NULL;
+  }
+  deadline = fc_now_ms() +
+             (uint64_t)(reg->policy_timeout_ms > 0 ? reg->policy_timeout_ms
+                                                   : RT_POLICY_TIMEOUT_MS_DEFAULT);
+  {
+    RtJobSpec spec = {
+      .argv = argv_buf, .stdin_path = in_path,
+      .stdout_path = out_path, .stderr_path = err_path,
+      .kind = JOB_ACTION, .run_id = r->ctx.run_id, .step_id = NULL,
+      .origin_event_id = r->ctx.origin_event_id,
+      .request_id = p->request_id, .workspace_root = workspace_root,
+      .action_id = def->id, .private_channel = 0,
+      .env_extra = env_extra, .deadline_ms = deadline,
+    };
+    if (rt_run_start_tracked_job(r, runner, &spec, &job) != 0) {
+      r->policy_pending_id[0] = '\0';
+      r->policy_pending_token[0] = '\0';
+      return rt_action_emit_rejected(
+                 r, p->request_id, def->id, p->task_id, "policy_gate_error",
+                 "policy gate process could not be started", "[]", p->sig) == 0
+                 ? 0 : -1;
+    }
+  }
+  p->policy_state = RT_POLICY_GATE_RUNNING;
   return 0;
 }

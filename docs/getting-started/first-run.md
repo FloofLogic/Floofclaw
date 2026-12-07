@@ -1,4 +1,5 @@
 # First Run
+<!-- ai-doc: category=getting-started | tasks="Execute the offline mock-backed hello floop, start a local gateway, and inspect your first run" | tags="first-run, hello-floop" -->
 
 **Preconditions:** run from the repository root after `make -j4`. The committed
 default is the mock-backed `hello` floop, so no account, API key, gateway, or
@@ -18,11 +19,14 @@ ready for the mock-backed path below.
 
 ## One-shot and gateway mode
 
-`fclaw run -h --text` is the simplest terminal path: it submits one event,
-temporarily hosts the runtime owner when no gateway is running, prints the
-reply, and exits. Interactive `fclaw -i -h` is a client of the long-running
-gateway and therefore needs `fclaw gateway start -h` first. Both paths use the
-same scheduler, floop, bus, and event log.
+`fclaw run -h --text` submits one event, temporarily hosts the runtime owner
+when no gateway is running, prints the reply, and exits. Interactive
+`fclaw -i -h` works the same way: it runs embedded when no gateway is active,
+and automatically attaches to a live gateway when you start one with
+`fclaw gateway start -h`. You can also invoke `/path/to/bin/fclaw` from any
+project directory outside the checkout; project actions confine to that
+directory while durable runtime state stays in `FCLAW_ROOT/workspace/`. Both
+paths use the same scheduler, floop, bus, and event log.
 
 ## 1. Build and make one mock-backed run
 

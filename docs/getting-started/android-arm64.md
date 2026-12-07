@@ -1,4 +1,5 @@
 # Android ARM64 build
+<!-- ai-doc: category=getting-started | tasks="Cross-compile the fclaw CLI binary for Android ARM64 / Termux via NDK and static deps" | tags="android-arm64, termux, cross-compile" -->
 
 FloofClaw cross-compiles its ordinary CLI binary for 64-bit Android. The
 result is:

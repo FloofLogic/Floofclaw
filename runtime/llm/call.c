@@ -1,4 +1,5 @@
 #include "llm.h"
+#include "kind.h"
 #include "provider_limit.h"
 #include "request.h"
 
@@ -253,8 +254,8 @@ static void write_provider_meta(const char *path, const char *floop,
            "\"local_limit_blocked\":%s,"
            "\"local_limit_reason\":%s,"
            "\"budget_outcome\":\"%s\","
-           "\"budget_reserved_usd\":%.6f,"
-           "\"budget_settled_usd\":%.6f,"
+           "\"budget_reserved_tokens\":%lld,"
+           "\"budget_settled_tokens\":%lld,"
            "\"json_repair\":%s"
            "}\n",
            floop_esc, agent_esc, profile_esc, provider_esc, kind_esc,
@@ -270,8 +271,8 @@ static void write_provider_meta(const char *path, const char *floop,
            usage->local_limit_reason[0] ? "true" : "false",
            local_limit_reason_json,
            llm_budget_outcome_name(usage->budget_outcome),
-           (double)usage->budget_reserved_micros / 1000000.0,
-           (double)usage->budget_settled_micros / 1000000.0,
+           usage->budget_reserved_tokens,
+           usage->budget_settled_tokens,
            repair_meta);
   (void)fs_write_text_atomic(path, out);
 }
@@ -288,9 +289,10 @@ int llm_call_request(const char *run_dir, const char *floop,
   char raw_req_path[PATH_MAX];
   char raw_resp_path[PATH_MAX];
   char meta_path[PATH_MAX];
-  char text_request_body[LLM_PROMPT_MAX + 1024];
+  char text_request_body[LLM_TEXT_REQUEST_BODY_CAP];
   char raw_response[LLM_RESP_MAX];
   char request_err[512];
+  const LlmKindSpec *kind_spec;
   const char *raw_request = NULL;
   size_t raw_request_len = 0U;
   LlmRequestBody request_body = {NULL, 0U, 0};
@@ -330,7 +332,11 @@ int llm_call_request(const char *run_dir, const char *floop,
   (void)fs_write_text_atomic(req_path, request->text);
 
   t0 = timing_monotonic_ms();
-  if (strcmp(provider.kind, "mock") == 0) {
+  kind_spec = llm_kind_find(provider.kind);
+  if (!kind_spec) {
+    fprintf(stderr, "llm: provider kind '%s' not implemented yet\n", provider.kind);
+    rc = -1;
+  } else if (!kind_spec->is_http) {
     if (request->media_count > 0U) {
       fprintf(stderr,
               "llm: mock provider does not support media; "
@@ -342,12 +348,9 @@ int llm_call_request(const char *run_dir, const char *floop,
       raw_request_len = strlen(request->text);
       snprintf(raw_response, sizeof(raw_response), "%s", response_out);
     }
-  } else if (strcmp(provider.kind, "http") == 0 ||
-             strcmp(provider.kind, "openai_chat") == 0 ||
-             strcmp(provider.kind, "openai_compat") == 0 ||
-             strcmp(provider.kind, "openai_responses") == 0 ||
-             strcmp(provider.kind, "gemini_key") == 0) {
+  } else {
     int limit_rc;
+    int streaming = llm_http_should_stream(provider.kind);
     if (llm_request_validate(provider.kind, request,
                              request_err, sizeof(request_err)) != 0 ||
         request_media_belongs_to_run(run_dir, request,
@@ -360,10 +363,11 @@ int llm_call_request(const char *run_dir, const char *floop,
           &provider, profile, request, "workspace/logs", &usage,
           raw_response, sizeof(raw_response));
       if (limit_rc == LLM_PROVIDER_LIMIT_OK) {
-        if (llm_request_body_build(profile, provider.kind, request,
-                                   text_request_body, sizeof(text_request_body),
-                                   &request_body,
-                                   request_err, sizeof(request_err)) != 0) {
+        if (llm_request_body_build_ex(profile, provider.kind, request,
+                                      streaming,
+                                      text_request_body, sizeof(text_request_body),
+                                      &request_body,
+                                      request_err, sizeof(request_err)) != 0) {
           rc = -1;
           fprintf(stderr, "llm: %s\n",
                   request_err[0] ? request_err : "request body build failed");
@@ -380,6 +384,9 @@ int llm_call_request(const char *run_dir, const char *floop,
             raw_request_saved = 1;
             rc = llm_http_call(profile, &provider,
                                request_body.data, request_body.len,
+                               streaming,
+                               request->allow_text_message &&
+                                   profile->tool_calling != LLM_TOOL_CALLING_PROMPT,
                                request->media_count > 0U
                                    ? LLM_HTTP_MEDIA_RETRY_CAP : -1,
                                response_out, response_out_len,
@@ -389,7 +396,7 @@ int llm_call_request(const char *run_dir, const char *floop,
         }
       } else if (limit_rc == LLM_PROVIDER_LIMIT_BLOCKED_RPM ||
                  limit_rc == LLM_PROVIDER_LIMIT_BLOCKED_DAILY ||
-                 limit_rc == LLM_PROVIDER_LIMIT_BLOCKED_USD) {
+                 limit_rc == LLM_PROVIDER_LIMIT_BLOCKED_TOKENS) {
         /* The block JSON is the response: the agent child prints it, so
          * the run's failure names the reason instead of a bare llm_call
          * failed (a 15/min local limit read as an outage to the operator). */
@@ -405,14 +412,10 @@ int llm_call_request(const char *run_dir, const char *floop,
           llm_provider_limit_settle_request(&provider, profile,
                                             "workspace/logs", &usage) != 0)
         fprintf(stderr,
-                "llm: daily_usd settlement failed for %s; reservation of "
-                "%.6f USD stands\n",
-                provider.id,
-                (double)usage.budget_reserved_micros / 1000000.0);
+                "llm: daily_tokens settlement failed for %s; reservation of "
+                "%lld tokens stands\n",
+                provider.id, usage.budget_reserved_tokens);
     }
-  } else {
-    fprintf(stderr, "llm: provider kind '%s' not implemented yet\n", provider.kind);
-    rc = -1;
   }
   {
     uint64_t finished = timing_monotonic_ms();
@@ -448,7 +451,7 @@ int llm_call_request(const char *run_dir, const char *floop,
 int llm_call(const char *run_dir, const char *floop, const char *agent_id,
              const LlmProfile *profile, const char *prompt,
              char *response_out, size_t response_out_len) {
-  LlmRequest request = {prompt, NULL, 0U};
+  LlmRequest request = {.text = prompt};
   return llm_call_request(run_dir, floop, agent_id, profile, &request,
                           response_out, response_out_len);
 }

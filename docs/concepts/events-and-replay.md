@@ -1,4 +1,5 @@
 # Events and Replay
+<!-- ai-doc: category=concepts | tasks="Understand event_log.jsonl format, bus envelopes, event types, apply-at-append reducers, and offline replay" | tags="events-and-replay, event-log-jsonl, replay, reducers" -->
 
 The central rule:
 
@@ -17,6 +18,7 @@ durable trace, not the hot-path input queue. Live state is in
 once per event at append time. See "Apply at append" below.
 
 ## Where events live
+<!-- ai: id=events-where | tasks="Locate per-run event_log.jsonl, bus.jsonl, and workspace/memory projection stores" | tags="event-locations, bus-jsonl" -->
 
 Per run:
 
@@ -42,6 +44,7 @@ count, and declared byte total. They never carry attachment bytes, base64, or
 signed transport URLs.
 
 ## Minimum event shape
+<!-- ai: id=event-min-shape | tasks="Check required fields on every accepted event record (event_id, seq, ts, type, source, payload)" | tags="event-shape, event-seq" -->
 
 ```json
 {
@@ -59,6 +62,7 @@ the emitter (`"user"`, `"kernel"`, `"action_runner"`, `"<agent_name>"`, …).
 `payload` is type-specific JSON.
 
 ## Bus envelope shape
+<!-- ai: id=bus-envelope-shape | tasks="Inspect inbox bus envelope JSON fields, routing metadata, and context derivation" | tags="bus-envelope, inbox-envelope" -->
 
 An inbox envelope is not a behavioral event — it is the submission the runtime
 owner admits, validates, and turns into a run's first event:
@@ -88,6 +92,7 @@ and continue to read `adapter_id`, `context_id`, and `ref` from their own
 payloads exactly as before.
 
 ## Event types
+<!-- ai: id=event-types | tasks="Look up every canonical event type across runs, agents, actions, tasks, affairs, and operations" | tags="event-types, canonical-events" -->
 
 The kernel and action_runner emit:
 
@@ -205,6 +210,7 @@ The v1 memory feature uses memory record events rather than
 Diagnostics live in `trace.jsonl`, never in the event log.
 
 ## Action request identity
+<!-- ai: id=action-request-identity | tasks="Verify runtime-minted actionreq_<run>_<seq> IDs and correlation across retries" | tags="actionreq-id, request-identity" -->
 
 Every `action_request` carries a stable `request_id`. Any subsequent
 `action_rejected`, `action_started`, `action_succeeded`, or `action_failed`
@@ -233,6 +239,7 @@ Declared local actions may replay, so their manifests must classify
 `outside_world` honestly and duplicate outcomes remain audit evidence.
 
 ## Reducer + state agent
+<!-- ai: id=reducer-state-agent | tasks="Compare synchronous event reducers against native state-projection agents" | tags="reducer-vs-agent, state-projection" -->
 
 The reducer is deterministic runtime code. `runtime/state.c` applies known event
 types to per-run `state.json`; durable memory records live in
@@ -250,6 +257,7 @@ agents propose state intent  →  events record proposals  →  reducers apply
 ```
 
 ## Apply at append (the live path)
+<!-- ai: id=apply-at-append | tasks="Trace rt_append_event validation, atomic append, and live reducer dispatch" | tags="apply-at-append, live-reducer-path" -->
 
 The reducer doesn't run as a periodic pass. It runs **once per event
 append**, in memory.
@@ -287,6 +295,7 @@ directly — no walk, no parse. It's called at step boundaries by the
 scheduler and the sync CLI loop.
 
 ## Replay
+<!-- ai: id=event-replay | tasks="Run offline replay (fclaw replay) to rebuild materialized state deterministically from event_log.jsonl" | tags="offline-replay, fclaw-replay" -->
 
 Given just the event log:
 
@@ -328,6 +337,7 @@ verified manifest and its downloaded run artifact. Provider calls are effects
 and are not automatically repeated by `replay`.
 
 ## What is and isn't an event
+<!-- ai: id=what-is-an-event | tasks="Distinguish durable behavioral events from diagnostic trace.jsonl entries and raw artifacts" | tags="event-vs-trace, trace-jsonl" -->
 
 Behavioral truth (events):
 
@@ -364,6 +374,7 @@ bounded `text` when present; successful salvage produces a minimal
 never silently truncated into a successful `{}`.
 
 ## Run-side artifacts
+<!-- ai: id=run-side-artifacts | tasks="Inspect numbered provider_calls, agent_outputs, and action_calls raw artifact directories" | tags="provider-calls-dir, agent-outputs-dir, action-calls-dir" -->
 
 ```text
 workspace/runs/<run_id>/

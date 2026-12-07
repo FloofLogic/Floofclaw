@@ -34,9 +34,9 @@ export LLM_MOCK_RESPONSE_PATHS="$PWD/tests/fixtures/smoke/managed_handle_restart
 run_one_process() {
   local prompt="$1"
   local out
-  ./bin/fclaw gateway start -a --floop openclaw >/dev/null
+  ./bin/fclaw gateway start -a --floop assistant >/dev/null
   gateway_running=1
-  out="$(./bin/fclaw run --floop openclaw --text "$prompt")"
+  out="$(./bin/fclaw run --floop assistant --text "$prompt")"
   printf '%s\n' "$out"
   grep -q 'MANAGED_HANDLE_RESTART_OK' <<<"$out"
   stop_gateway

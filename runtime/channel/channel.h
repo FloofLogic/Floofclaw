@@ -21,6 +21,15 @@
  * Channels do not call agents, actions, or inbox-drain helpers directly. They
  * publish to the bus and receive delivery log entries; the runtime owner is
  * the only runtime driver. */
+typedef void (*ChannelStreamDeltaFn)(const char *delta, size_t delta_len,
+                                     const char *run_id, void *user);
+
+int channel_synchronous_stream(const char *channel, const char *loop_name,
+                               const char *user_text,
+                               ChannelStreamDeltaFn on_delta, void *user,
+                               char *response_out, size_t response_out_len,
+                               char *run_id_out, size_t run_id_out_len);
+
 int channel_synchronous(const char *channel, const char *loop_name,
                         const char *user_text,
                         char *response_out, size_t response_out_len,

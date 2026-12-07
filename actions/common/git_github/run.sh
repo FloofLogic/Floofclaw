@@ -37,7 +37,7 @@ case "$kind" in
   *) emit_error "BAD_ARGS" "args.kind is required with op:start and must be check, git, or gh" ;;
 esac
 
-workspace_root="${FCLAW_WORKSPACE_ROOT:-}"
+workspace_root="${FCLAW_PROJECT_DIR:-${FCLAW_WORKSPACE_ROOT:-}}"
 [ -n "$workspace_root" ] || emit_error "CONFIG_ERROR" "FCLAW_WORKSPACE_ROOT is required"
 [ -d "$workspace_root" ] || emit_error "CONFIG_ERROR" "FCLAW_WORKSPACE_ROOT must name an existing directory"
 workspace_root="$(cd "$workspace_root" && pwd -P)" ||

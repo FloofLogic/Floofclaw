@@ -11,6 +11,7 @@
 #include "agent_errors.h"
 #include "agents.h"
 #include "llm/llm.h"
+#include "llm/request.h"
 #include "support/json.h"
 #include "support/heap_guard.h"
 
@@ -235,10 +236,89 @@ static int decision_repair_budget(const RtAgentMeta *meta) {
   return meta->decision_repair_attempts;
 }
 
+static int append_structured_repair_turns(const char *prev_req_path,
+                                          const char *out_req_path,
+                                          int attempt,
+                                          const char *reason,
+                                          const char *previous) {
+  char *prev_text = NULL;
+  JsonRef root, sys_ref, msgs_ref, tools_ref, atm_ref;
+  char *sys_compact = NULL, *msgs_compact = NULL, *tools_compact = NULL;
+  char *esc_prev = NULL, *esc_fb = NULL, *out_buf = NULL;
+  char feedback[RT_LARGE * 2];
+  int allow_text = 0;
+  size_t mlen, need;
+  int rc = -1;
+  if (!prev_req_path || !out_req_path || !out_req_path[0]) return 0;
+  if (fs_read_text(prev_req_path, &prev_text, FS_READ_TEXT_DEFAULT_CAP * 4U) != 0 ||
+      !prev_text)
+    return 0; /* non-fatal if prior turn had no v2 request */
+  if (json_ref_top_object(prev_text, &root) != 0 ||
+      json_ref_object_get(&root, "system", &sys_ref) != 0 ||
+      json_ref_object_get_array(&root, "messages", &msgs_ref) != 0 ||
+      json_ref_object_get_array(&root, "tools", &tools_ref) != 0)
+    goto done;
+  if (json_ref_object_get(&root, "allow_text_message", &atm_ref) == 0 &&
+      atm_ref.type == JSON_REF_BOOL)
+    allow_text = (strncmp(atm_ref.start, "true", 4) == 0);
+  sys_compact = json_ref_value_compact_dup(&sys_ref);
+  msgs_compact = json_ref_value_compact_dup(&msgs_ref);
+  tools_compact = json_ref_value_compact_dup(&tools_ref);
+  if (!sys_compact || !msgs_compact || !tools_compact) goto done;
+  mlen = strlen(msgs_compact);
+  if (mlen < 2U || msgs_compact[0] != '[' || msgs_compact[mlen - 1U] != ']')
+    goto done;
+  snprintf(feedback, sizeof(feedback),
+           "Your previous response was rejected (repair attempt %d). "
+           "Nothing from it was executed or delivered.\n"
+           "Reason: %s\n"
+           "Correction required: fix the reason above and do not repeat "
+           "the rejected response.",
+           attempt, reason ? reason : "invalid output");
+  {
+    size_t prev_esc_len = llm_json_escaped_len(previous ? previous : "");
+    size_t fb_esc_len = llm_json_escaped_len(feedback);
+    if (prev_esc_len == SIZE_MAX || fb_esc_len == SIZE_MAX) goto done;
+    esc_prev = (char *)fc_xmalloc(prev_esc_len + 1U);
+    esc_fb = (char *)fc_xmalloc(fb_esc_len + 1U);
+    if (!esc_prev || !esc_fb ||
+        json_escape(previous ? previous : "", esc_prev, prev_esc_len + 1U) != 0 ||
+        json_escape(feedback, esc_fb, fb_esc_len + 1U) != 0)
+      goto done;
+    need = strlen(sys_compact) + mlen + strlen(tools_compact) +
+           prev_esc_len + fb_esc_len + 256U;
+    out_buf = (char *)fc_xmalloc(need);
+    if (!out_buf) goto done;
+    if (snprintf(out_buf, need,
+                 "{\"version\":2,\"system\":%s,\"messages\":%.*s%s"
+                 "{\"role\":\"assistant\",\"content\":\"%s\"},"
+                 "{\"role\":\"user\",\"content\":\"%s\"}],"
+                 "\"tools\":%s,\"allow_text_message\":%s}\n",
+                 sys_compact,
+                 (int)(mlen - 1U), msgs_compact,
+                 mlen > 2U ? "," : "",
+                 esc_prev, esc_fb,
+                 tools_compact,
+                 allow_text ? "true" : "false") >= (int)need)
+      goto done;
+    rc = fs_write_text_atomic(out_req_path, out_buf);
+  }
+done:
+  fc_xfree(out_buf);
+  fc_xfree(esc_fb);
+  fc_xfree(esc_prev);
+  fc_xfree(tools_compact);
+  fc_xfree(msgs_compact);
+  fc_xfree(sys_compact);
+  free(prev_text);
+  return rc;
+}
+
 static int apply_agent_output_repair(const RtStep *step,
                                      const RtAgentMeta *meta,
                                      RtAgentInvocation *inv) {
   char dir[PATH_MAX], marker_reason[RT_LARGE], previous_path[PATH_MAX];
+  char prev_req_path[PATH_MAX];
   char *previous = NULL;
   char *repaired = NULL;
   int seq = 0, attempt = 0;
@@ -270,9 +350,18 @@ static int apply_agent_output_repair(const RtStep *step,
       "exactly and corrects the reason above. Do not repeat the rejected "
       "response.\n",
       inv->input, attempt, marker_reason, previous);
-  if (n < 0 || n >= RT_XL) goto fail;
+  if (n < 0 || n >= RT_XL ||
+      llm_prompt_check_budget(repaired, NULL, NULL) != 0) goto fail;
   snprintf(inv->input, sizeof(inv->input), "%s", repaired);
   if (fs_write_text_atomic(inv->in_path, inv->input) != 0) goto fail;
+  if (inv->llm_request_path[0] &&
+      snprintf(prev_req_path, sizeof(prev_req_path),
+               "%s/%03d_%s.llm_request.json", dir, seq - 1, step->id) <
+          (int)sizeof(prev_req_path)) {
+    if (append_structured_repair_turns(prev_req_path, inv->llm_request_path,
+                                       attempt, marker_reason, previous) != 0)
+      goto fail;
+  }
   fc_xfree(repaired);
   fc_xfree(previous);
   return 0;
@@ -356,7 +445,7 @@ static int start_llm_agent_job(RtRun *r, const RtStep *step,
     setenv("LLM_MOCK_RESPONSE_PATH", mock_path, 1);
   }
   {
-    char *argv[20];
+    char *argv[24];
     size_t argc = 0;
     argv[argc++] = (char *)rt_exe_path();
     argv[argc++] = (char *)"internal";
@@ -373,6 +462,10 @@ static int start_llm_agent_job(RtRun *r, const RtStep *step,
     argv[argc++] = (char *)inv->in_path;
     argv[argc++] = (char *)"--out";
     argv[argc++] = (char *)inv->out_path;
+    if (inv->llm_request_path[0]) {
+      argv[argc++] = (char *)"--request";
+      argv[argc++] = inv->llm_request_path;
+    }
     if (inv->media_manifest_path[0]) {
       argv[argc++] = (char *)"--media";
       argv[argc++] = inv->media_manifest_path;
@@ -385,6 +478,7 @@ static int start_llm_agent_job(RtRun *r, const RtStep *step,
       .origin_event_id = r->ctx.origin_event_id,
       .request_id = NULL, .bound_task_id = inv->bound_task_id,
       .bound_work_rev = inv->bound_work_rev,
+      .workspace_root = r->ctx.workspace,
       .deadline_ms = deadline,
     };
     launch_rc = rt_run_start_tracked_job(r, runner, &spec, &job);
@@ -413,6 +507,7 @@ static int start_script_agent_job(RtRun *r, const RtStep *step,
       .origin_event_id = r->ctx.origin_event_id,
       .request_id = NULL, .bound_task_id = inv->bound_task_id,
       .bound_work_rev = inv->bound_work_rev,
+      .workspace_root = r->ctx.workspace,
       .deadline_ms = deadline,
     };
     if (rt_run_start_tracked_job(r, runner, &spec, NULL) != 0) return -1;
@@ -734,7 +829,8 @@ int rt_agent_runner_complete_job(RtRun *r, RtJob *job) {
   rt_clear_rejected_agent_detail();
   if (!step ||
       rt_agent_append_output_file(&r->ctx, step, meta ? meta->executor : "script",
-                                  meta, job->bound_task_id,
+                                  meta, &r->scheduler->actions,
+                                  job->bound_task_id,
                                   job->bound_work_rev,
                                   job->out_path, normalized, sizeof(normalized)) != 0) {
     /* A structurally malformed decision (stray call key, missing name) gets

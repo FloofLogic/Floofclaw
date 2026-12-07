@@ -92,6 +92,17 @@ assert_agent_failure "operation complete missing capability -a" \
   ./bin/fclaw operation complete -a --status succeeded
 assert_agent_failure "operation complete unknown flag -a" \
   ./bin/fclaw operation complete -a --nonsense
+assert_agent "policy list default" ./bin/fclaw policy list >/dev/null
+assert_agent "policy list -a" ./bin/fclaw policy list -a >/dev/null
+assert_human "policy list -h" ./bin/fclaw policy list -h >/dev/null
+assert_agent_failure "policy decide missing capability default" \
+  ./bin/fclaw policy decide --decision allow
+assert_agent_failure "policy decide missing capability -a" \
+  ./bin/fclaw policy decide -a --decision allow
+assert_rejected "policy list mode conflict" \
+  ./bin/fclaw policy list -a -h
+assert_rejected "policy decide mode conflict" \
+  ./bin/fclaw policy decide -a -h --decision allow
 
 run_json="$(assert_agent "run default" ./bin/fclaw run --text hello)"
 run_id="$(printf '%s\n' "$run_json" |
@@ -174,13 +185,38 @@ assert_agent "action auth default" ./bin/fclaw action auth \
 assert_agent "action auth -a" ./bin/fclaw action auth -a \
   --name gcal -- client list >/dev/null
 
+./bin/fclaw -i -a </dev/null || fail "embedded -i rejected -a"
+./bin/fclaw -i -h </dev/null || fail "embedded -i rejected -h"
+./bin/fclaw channel cli -a </dev/null || fail "channel cli rejected -a"
 ./bin/fclaw channel ws -a </dev/null || fail "channel ws rejected -a"
 ./bin/fclaw channel irc -a </dev/null || fail "channel irc rejected -a"
 ./bin/fclaw channel ws -h </dev/null || fail "channel ws rejected -h"
 ./bin/fclaw channel irc -h </dev/null || fail "channel irc rejected -h"
+assert_agent_failure "invalid --root -a" ./bin/fclaw --root /nonexistent-fclaw-root run -a --text hi
+assert_agent_failure "invalid --dir -a" ./bin/fclaw --dir /nonexistent-fclaw-dir run -a --text hi
 
 assert_human_failure "top-level -h" ./bin/fclaw -h
 assert_human "run -h" ./bin/fclaw run -h --text hello
+stream_h="$(FCLAW_MOCK_STREAM_CHUNK_BYTES=4 FCLAW_MOCK_STREAM_DELAY_MS=5 ./bin/fclaw run -h --text hello)" ||
+  fail "streamed run -h failed"
+[[ "$stream_h" == *$'\033['* ]] || fail "streamed run -h omitted ANSI styling"
+stream_hits="$(printf '%s\n' "$stream_h" | grep -c 'FloofClaw is running locally' || true)"
+[[ "$stream_hits" -eq 1 ]] ||
+  fail "streamed run -h printed reply $stream_hits times instead of once: $stream_h"
+stream_a="$(FCLAW_MOCK_STREAM_CHUNK_BYTES=4 FCLAW_MOCK_STREAM_DELAY_MS=5 ./bin/fclaw run -a --text hello)" ||
+  fail "streamed run -a failed"
+[[ "$stream_a" != *$'\033['* ]] || fail "streamed run -a leaked ANSI bytes"
+jq -e '.status == "done" and (.result | contains("FloofClaw is running locally"))' >/dev/null <<<"$stream_a" ||
+  fail "streamed run -a emitted non-JSON or corrupted stdout: $stream_a"
+stream_ih="$(printf 'hello\n' | FCLAW_MOCK_STREAM_CHUNK_BYTES=4 FCLAW_MOCK_STREAM_DELAY_MS=5 ./bin/fclaw -i -h)" ||
+  fail "streamed embedded -i -h failed"
+stream_ih_hits="$(printf '%s\n' "$stream_ih" | grep -c 'FloofClaw is running locally' || true)"
+[[ "$stream_ih_hits" -eq 1 ]] ||
+  fail "streamed embedded -i -h printed reply $stream_ih_hits times instead of once: $stream_ih"
+stream_ia="$(printf 'hello\n' | FCLAW_MOCK_STREAM_CHUNK_BYTES=4 FCLAW_MOCK_STREAM_DELAY_MS=5 ./bin/fclaw -i -a)" ||
+  fail "streamed embedded -i -a failed"
+jq -e '.channel == "cli" and .status == "done"' >/dev/null <<<"$stream_ia" ||
+  fail "streamed embedded -i -a emitted bad JSONL: $stream_ia"
 assert_human "view -h" ./bin/fclaw view -h "$run_id"
 assert_human "replay -h" ./bin/fclaw replay -h \
   "workspace/runs/$run_id/event_log.jsonl"

@@ -1,0 +1,69 @@
+{
+  "id": "web_search",
+  "description": "Search the live web by query and return a bounded summary plus real source titles, snippets, and URLs. Managed operation: call with op:start and query (plus optional max_results 1-8). Use this to discover URLs or check current facts before calling web_read on a specific URL.",
+  "outside_world": true,
+  "private_credentials": true,
+  "config": [
+    {
+      "name": "WEB_SEARCH_PROVIDER",
+      "key": "provider",
+      "kind": "string",
+      "required": false
+    },
+    {
+      "name": "WEB_SEARCH_SEARXNG_URL",
+      "key": "searxng_url",
+      "kind": "string",
+      "required": false
+    },
+    {
+      "name": "WEB_SEARCH_GEMINI_MODEL",
+      "key": "gemini_model",
+      "kind": "string",
+      "required": false
+    },
+    {
+      "name": "WEB_SEARCH_BASE_URL",
+      "key": "base_url",
+      "kind": "string",
+      "required": false
+    }
+  ],
+  "args_schema": {
+    "type": "object",
+    "required": [
+      "op",
+      "query"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "op": {
+        "type": "string",
+        "enum": [
+          "start"
+        ],
+        "description": "Operation to perform. 'start' searches and finishes synchronously."
+      },
+      "query": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "description": "Plain-text web search query. Required with op:start."
+      },
+      "max_results": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 8,
+        "description": "Maximum search results to return (1-8, default 5)."
+      }
+    }
+  },
+  "exec": [
+    "bash",
+    "run.sh"
+  ],
+  "timeout_ms": 30000,
+  "contract": "managed_operation",
+  "default_timeout_ms": 60000,
+  "max_timeout_ms": 120000
+}

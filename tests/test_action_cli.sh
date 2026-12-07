@@ -60,6 +60,16 @@ export FCLAW_VERIFY_ACTION_CLI=1
 export FCLAW_ACTION_EXEC_TIMEOUT_MS="${FCLAW_ACTION_EXEC_TIMEOUT_MS:-10000}"
 export THRASH_CAP_HOLD_SECONDS=60
 export PATH="$(pwd -P)/tests/fixtures/gcal:$PATH"
+# Operators' inherited PATHs can be long. The runtime owner and every
+# managed worker below inherit this one, padded past any fixed-size buffer
+# (macOS PATH_MAX is 1,024; Linux is 4,096) so the worker launch must size
+# its prefixed PATH from the real input instead of exiting 126.
+long_path_pad=""
+for i in {1..180}; do
+  long_path_pad+=":/nonexistent/fclaw-long-path-padding-entry-$(printf '%03d' "$i")"
+done
+export PATH="$PATH$long_path_pad"
+(( ${#PATH} > 8192 )) || fail "long PATH fixture is only ${#PATH} bytes"
 export FCLAW_HOME="$(pwd -P)/workspace/gcal-secret-home"
 export FAKE_GOG_ARGV_LOG="$(pwd -P)/workspace/fake-gog-argv.log"
 
@@ -106,6 +116,18 @@ run_action workspace/action-cli-bash.json bash \
   '{"op":"start","cmd":"printf action-cli-subprocess"}'
 grep -q 'action-cli-subprocess' workspace/action-cli-bash.json ||
   fail 'subprocess result did not return to cli'
+
+# A manifest-required argument is enforced before the action starts: a
+# missing bash.cmd must be refused, not run as an empty shell that succeeds.
+run_action_failure workspace/action-cli-bash-no-cmd.json bash '{"op":"start"}'
+grep -q 'invalid_args' workspace/action-cli-bash-no-cmd.json ||
+  fail 'bash without cmd was not rejected as invalid_args'
+no_cmd_log="$(grep -l '"type":"action_rejected".*"action":"bash"' \
+  workspace/runs/*/event_log.jsonl | head -n 1)"
+[[ -n "$no_cmd_log" ]] || fail 'bash without cmd recorded no action_rejected'
+if grep -q '"type":"action_started"\|"type":"action_succeeded"' "$no_cmd_log"; then
+  fail 'bash without cmd reached action_started'
+fi
 
 printf '%s\n' '{"web":{"client_id":"wrong-type","client_secret":"must-not-store"}}' \
   > workspace/gcal-wrong-client.json
@@ -301,6 +323,13 @@ grep -q '# Assigned task' "$prompt" ||
   fail 'managed Codex prompt omitted task boundary'
 grep -q 'Verify the managed Codex action instructions.' "$prompt" ||
   fail 'managed Codex prompt omitted assigned task'
+exit_file="$(dirname "$prompt")/exit_code"
+for _ in {1..200}; do
+  [[ -s "$exit_file" ]] && break
+  sleep 0.02
+done
+[[ "$(cat "$exit_file" 2>/dev/null)" == "0" ]] ||
+  fail "managed Codex worker under a ${#PATH}-byte PATH exited $(cat "$exit_file" 2>/dev/null || printf 'without an exit code')"
 grep -q '# Shared task working memory' "$prompt" ||
   fail 'managed Codex prompt omitted shared working-memory boundary'
 grep -q 'working_memory_append' "$prompt" ||

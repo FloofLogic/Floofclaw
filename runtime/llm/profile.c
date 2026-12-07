@@ -1,4 +1,5 @@
 #include "llm.h"
+#include "kind.h"
 
 #include "../secure/auth.h"
 #include "../secure/secret_store.h"
@@ -74,7 +75,23 @@ int llm_load_profile_with_error(const char *profile_id, LlmProfile *out,
         profile_id);
   }
   out->max_output_tokens = LLM_DEFAULT_MAX_OUTPUT_TOKENS;
+  out->tool_calling = LLM_TOOL_CALLING_AUTO;
   (void)json_ref_object_get_string(&match, "effort", out->effort, sizeof(out->effort));
+  if (json_ref_object_get(&match, "tool_calling", &value) == 0) {
+    char mode[LLM_ID_MAX] = "";
+    if (json_ref_string_copy(&value, mode, sizeof(mode)) != 0 ||
+        (strcmp(mode, "auto") != 0 &&
+         strcmp(mode, "native") != 0 &&
+         strcmp(mode, "prompt") != 0)) {
+      free(text);
+      return profile_error(
+          err, err_len,
+          "profile '%s' has invalid tool_calling; fix: set tool_calling to auto, native, or prompt",
+          profile_id);
+    }
+    if (strcmp(mode, "native") == 0) out->tool_calling = LLM_TOOL_CALLING_NATIVE;
+    else if (strcmp(mode, "prompt") == 0) out->tool_calling = LLM_TOOL_CALLING_PROMPT;
+  }
   if (json_ref_object_get(&match, "max_output_tokens", &value) == 0) {
     if (json_ref_get_long(&value, &max_output_tokens) != 0) {
       free(text);
@@ -104,15 +121,14 @@ int llm_load_profile(const char *profile_id, LlmProfile *out) {
 int llm_load_provider(const char *provider_id, LlmProvider *out) {
   JsonRef root, match;
   JsonRef limits;
-  JsonRef usd_value;
+  JsonRef retired;
   long long limit = 0;
-  double usd_limit = 0.0;
   char *text = NULL;
   if (!provider_id || !out) return -1;
   memset(out, 0, sizeof(*out));
   out->rpm_limit = -1;
   out->daily_limit = -1;
-  out->daily_usd_limit = -1.0;
+  out->daily_token_limit = -1;
   if (find_in_array(registry_path(), "providers", provider_id, &root, &match, &text) != 0) return -1;
   if (json_ref_object_get_string(&match, "id", out->id, sizeof(out->id)) != 0 ||
       json_ref_object_get_string(&match, "kind", out->kind, sizeof(out->kind)) != 0) {
@@ -125,13 +141,24 @@ int llm_load_provider(const char *provider_id, LlmProvider *out) {
   if (json_ref_object_get_object(&match, "limits", &limits) == 0) {
     if (json_ref_object_get_long(&limits, "rpm", &limit) == 0) out->rpm_limit = (int)limit;
     if (json_ref_object_get_long(&limits, "daily", &limit) == 0) out->daily_limit = (int)limit;
-    if (json_ref_object_get(&limits, "daily_usd", &usd_value) == 0) {
-      if (json_ref_get_double(&usd_value, &usd_limit) != 0 ||
-          usd_limit < 0.0 || usd_limit > 1000000.0) {
+    if (json_ref_object_get(&limits, "daily_tokens", &retired) == 0) {
+      if (json_ref_get_long(&retired, &limit) != 0 || limit < 0) {
+        fprintf(stderr,
+                "llm: provider %s limits.daily_tokens must be a "
+                "non-negative integer\n", provider_id);
         free(text);
         return -1;
       }
-      out->daily_usd_limit = usd_limit;
+      out->daily_token_limit = limit;
+    }
+    /* A configured spend cap must never silently become no cap. */
+    if (json_ref_object_get(&limits, "daily_usd", &retired) == 0) {
+      fprintf(stderr,
+              "llm: provider %s sets limits.daily_usd, which was removed; "
+              "FloofClaw no longer prices calls. Use limits.daily_tokens\n",
+              provider_id);
+      free(text);
+      return -1;
     }
   }
   free(text);
@@ -139,12 +166,7 @@ int llm_load_provider(const char *provider_id, LlmProvider *out) {
 }
 
 static int supported_provider_kind(const char *kind) {
-  return kind && (strcmp(kind, "mock") == 0 ||
-                  strcmp(kind, "http") == 0 ||
-                  strcmp(kind, "openai_chat") == 0 ||
-                  strcmp(kind, "openai_compat") == 0 ||
-                  strcmp(kind, "openai_responses") == 0 ||
-                  strcmp(kind, "gemini_key") == 0);
+  return llm_kind_find(kind) != NULL;
 }
 
 int llm_validate_profile_startup(const char *profile_id,

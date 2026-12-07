@@ -462,6 +462,15 @@ int task_store_evicts_terminal_tasks_to_admit_new_work(void) {
   rc |= expect_substr(tasks, "task_open_000",
                       "no live task is evicted to make room");
   free(tasks);
+  {
+    char *narration = NULL;
+    rc |= test_read_file("workspace/logs/narration.jsonl", &narration);
+    rc |= expect_substr(narration, "task store nearing cap: 24/32 active tasks",
+                        "nearing-cap warning is narrated at 24/32 active tasks");
+    rc |= expect_substr(narration, "task store full: 32/32 active tasks",
+                        "full-cap rejection is narrated at 32/32 active tasks");
+    free(narration);
+  }
   return rc;
 }
 
@@ -1862,7 +1871,7 @@ int concrete_request_queues_managed_work(void) {
   char *saved_paths = capture_env_value("LLM_MOCK_RESPONSE_PATHS");
   char *saved_codex = capture_env_value("FCLAW_CODEX_BIN");
   char *saved_sync = capture_env_value("FCLAW_CODEX_START_SYNC_MS");
-  char response[8192], run_id[64];
+  HarnessGateway *g = NULL;
   char *logs = NULL;
   int rc = 0;
 
@@ -1878,15 +1887,22 @@ int concrete_request_queues_managed_work(void) {
                "tests/fixtures/smoke/modern_chat_frogger_work.json:"
                "tests/fixtures/smoke/modern_result_frogger.json", 1);
   rc |= write_floofclaw_fixed_floop();
-  rc |= expect(harness_run("tests", "floofclaw_fixed",
-                           "Build a Frogger game in frogger.html.",
-                           response, sizeof(response), run_id,
-                           sizeof(run_id)) == 0,
-               "modern concrete request completes");
+  g = harness_gateway_init("floofclaw_fixed");
+  rc |= expect(g != NULL, "initialize modern Codex gateway fixture");
+  if (g) {
+    rc |= expect(harness_gateway_publish(
+                     g, "tests", "Build a Frogger game in frogger.html.") == 0,
+                 "publish concrete managed-work request");
+    rc |= expect(harness_gateway_drive_until_completed(g, 2, 5000) == 0,
+                 "modern concrete request and correlated result run complete");
+    harness_gateway_close(g);
+  }
   rc |= test_read_run_event_log("run_002", &logs);
   rc |= expect_file_exists("workspace/frogger.html");
   rc |= expect_substr(logs, "operation_result",
                       "managed operation publishes a correlated result");
+  rc |= expect_substr(logs, "frogger.html is ready.",
+                      "result manager handles the correlated operation_result");
 
   free(logs);
   restore_env_value("FCLAW_CODEX_START_SYNC_MS", saved_sync);
@@ -2541,13 +2557,6 @@ int generic_calls_large_write_file_payload_executes(void) {
                         "      \"args\": {\n"
                         "        \"message\": \"big.html is ready.\"\n"
                         "      }\n"
-                        "    },\n"
-                        "    {\n"
-                        "      \"name\": \"task.update\",\n"
-                        "      \"args\": {\n"
-                        "        \"task_id\": \"__TASK_ID__\",\n"
-                        "        \"state\": \"completed\"\n"
-                        "      }\n"
                         "    }\n"
                         "  ]\n"
                         "}\n");
@@ -2557,7 +2566,7 @@ int generic_calls_large_write_file_payload_executes(void) {
            "workspace/test_openclaw_large_write_conversation.json");
   (void)setenv("FCLAW_MODEL_PROFILES", "tests/fixtures/smoke/model_profiles_mock.json", 1);
   (void)setenv("LLM_MOCK_RESPONSE_PATHS", paths, 1);
-  run_rc = harness_run("tests", "openclaw",
+  run_rc = harness_run("tests", "assistant",
                        "please make a small browser frogger app in single-page html",
                        response, sizeof(response), run_id, sizeof(run_id));
   rc |= expect(run_rc == 0, "generic calls large write_file run succeeds");
@@ -2817,6 +2826,7 @@ int memory_compaction_request_appears_above_threshold_and_keeps_newest_20(void) 
   rc |= expect_substr(event_log, "\"compact_through_message_id\":\"msg_000020\"",
                       "token threshold request leaves configured raw tail");
   free(event_log);
+  rt_context_clear_memory_compaction(&ctx);
   return rc;
 }
 
@@ -2899,10 +2909,12 @@ int memory_compaction_request_survives_a_deployment_sized_store(void) {
                "oversized window still produces a request");
   rc |= expect(ctx.memory_compaction_due,
                "compaction is due for a deployment-sized store");
-  rc |= expect(strlen(ctx.memory_compaction_json) > 16384,
+  rc |= expect(ctx.memory_compaction_json &&
+                   strlen(ctx.memory_compaction_json) > 16384,
                "the request is past the 16 KB event-payload size");
-  rc |= expect(strlen(ctx.memory_compaction_json) <
-                   (size_t)RT_MEMORY_COMPACTION_PAYLOAD_MAX,
+  rc |= expect(ctx.memory_compaction_json &&
+                   strlen(ctx.memory_compaction_json) <
+                       (size_t)RT_MEMORY_COMPACTION_PAYLOAD_MAX,
                "the request stays inside the payload budget");
   rc |= test_read_run_event_log("run_001", &event_log);
   rc |= expect_substr(event_log, "\"type\":\"memory_compaction_requested\"",
@@ -2919,6 +2931,7 @@ int memory_compaction_request_survives_a_deployment_sized_store(void) {
   rc |= expect(line_len > 16384,
                "the committed event line carries the whole request, not a prefix");
   free(event_log);
+  rt_context_clear_memory_compaction(&ctx);
   return rc;
 }
 
@@ -2943,7 +2956,9 @@ int memory_compaction_with_an_empty_slot_fails_before_the_provider(void) {
   memset(&compactor_meta, 0, sizeof(compactor_meta));
   snprintf(compactor_meta.id, sizeof(compactor_meta.id), "memory_compactor");
   compactor_meta.memory_compaction_context_only = 1;
-  rc |= expect(ctx.memory_compaction_json[0] == '\0', "the slot starts empty");
+  rc |= expect(!ctx.memory_compaction_json ||
+                   ctx.memory_compaction_json[0] == '\0',
+               "the slot starts empty");
   rc |= expect(rt_agent_prepare_invocation(&ctx, "floofclaw", &step, "llm",
                                            &empty_registry, &compactor_meta,
                                            NULL, 0, &inv) != 0,
@@ -2956,6 +2971,7 @@ int memory_compaction_with_an_empty_slot_fails_before_the_provider(void) {
                "no agent input is written for a failed projection");
   free(written);
   free(event_log);
+  rt_context_clear_memory_compaction(&ctx);
   return rc;
 }
 
@@ -3041,6 +3057,7 @@ int memory_compaction_not_requested_below_threshold_or_min_range(void) {
   rc |= expect_no_substr(event_log, "memory_compaction_requested",
                          "no request is written for too-small selected range");
   free(event_log);
+  rt_context_clear_memory_compaction(&ctx);
   return rc;
 }
 

@@ -157,7 +157,8 @@ int bus_type_is_reserved(const char *type) {
    * kind the kernel has not invented yet. */
   static const char *kReservedPrefixes[] = {
       "user_", "action_", "affair_", "operation_",
-      "work_", "task_",   "run_",    "memory_",    NULL};
+      "work_", "task_",   "run_",    "memory_",
+      "policy_", NULL};
   if (!type || !*type) return 1;
   for (int i = 0; kReservedPrefixes[i]; ++i)
     if (strncmp(type, kReservedPrefixes[i],

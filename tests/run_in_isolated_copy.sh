@@ -46,6 +46,8 @@ trap 'exit 143' TERM
 rsync -a --exclude '.git' --exclude '.fclaw' --exclude 'workspace' \
   --exclude 'secrets' \
   --exclude 'tmp' \
+  --exclude 'dev_research' \
+  --exclude '.zig-cache' \
   --exclude '.fclaw-test-isolated' \
   --exclude '.thrash-*' ./ "$tmpdir"/
 cd "$tmpdir"

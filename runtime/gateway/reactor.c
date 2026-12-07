@@ -38,7 +38,13 @@ int fc_pollset_add(FcPollSet *ps, int fd, short events, FcReactorModule *owner, 
 void fc_reactor_init(FcReactor *r) {
   if (!r) return;
   memset(r, 0, sizeof(*r));
+  r->stop_fd = -1;
   r->default_timeout_ms = 200;
+}
+
+void fc_reactor_set_stop_fd(FcReactor *r, int fd) {
+  if (!r) return;
+  r->stop_fd = fd;
 }
 
 int fc_reactor_register(FcReactor *r, FcReactorModule *m) {
@@ -120,7 +126,8 @@ int fc_reactor_run(FcReactor *r, volatile sig_atomic_t *stop_flag, int default_t
   /* main loop:  collect_fds  ->  poll  ->  dispatch ready fds  ->  tick */
   while (!stop_flag || !*stop_flag) {
     FcPollSet ps;
-    struct pollfd pfds[FC_POLL_MAX_FDS];
+    struct pollfd pfds[FC_POLL_MAX_FDS + 1];
+    nfds_t nfds;
     int rc;
     uint64_t now;
 
@@ -149,7 +156,15 @@ int fc_reactor_run(FcReactor *r, volatile sig_atomic_t *stop_flag, int default_t
       pfds[i].events = ps.entries[i].events;
       pfds[i].revents = 0;
     }
+    nfds = (nfds_t)ps.count;
+    if (r->stop_fd >= 0) {
+      pfds[nfds].fd = r->stop_fd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      nfds++;
+    }
 
+    if (stop_flag && *stop_flag) break;
     {
       uint64_t now_pre = fc_now_ms();
       uint64_t earliest = now_pre + (uint64_t)r->default_timeout_ms;
@@ -163,9 +178,10 @@ int fc_reactor_run(FcReactor *r, volatile sig_atomic_t *stop_flag, int default_t
       }
       timeout_ms = (earliest <= now_pre) ? 0 : (int)(earliest - now_pre);
       if (timeout_ms > r->default_timeout_ms) timeout_ms = r->default_timeout_ms;
-      rc = poll(pfds, (nfds_t)ps.count, timeout_ms);
+      rc = poll(pfds, nfds, timeout_ms);
     }
     r->total_polls++;
+    if (stop_flag && *stop_flag) break;
     if (rc < 0) {
       if (errno == EINTR) continue;
       fprintf(stderr, "reactor: poll failed: %s\n", strerror(errno));

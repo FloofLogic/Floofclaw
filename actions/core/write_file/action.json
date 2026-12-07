@@ -5,7 +5,9 @@
   "args_schema": {
     "type": "object",
     "required": [
-      "op"
+      "op",
+      "path",
+      "content"
     ],
     "additionalProperties": false,
     "properties": {

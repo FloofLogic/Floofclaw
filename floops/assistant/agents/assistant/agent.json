@@ -1,0 +1,23 @@
+{
+  "id": "assistant",
+  "executor": "llm",
+  "model": { "ref": "floofclaw_manager" },
+  "actions": ["all_actions"],
+  "bootstrap_actions": [
+    "message",
+    "action_list",
+    "affair_open",
+    "note_add",
+    "defer",
+    "affair_close",
+    "working_memory_append"
+  ],
+  "autocomplete_message_task_on_send": true,
+  "repair_attempts": 2,
+  "listen": [
+    "event",
+    "memory",
+    "tasks",
+    "affairs"
+  ]
+}

@@ -1,4 +1,5 @@
 # Contributing
+<!-- ai-doc: category=operations | tasks="Contribution guidelines, C11/bash stack requirements, and required verification gates" | tags="contributing, pull-requests" -->
 
 Short version: bug reports are gold, ideas are welcome, patches are
 welcome, and contributions are submitted under Apache License 2.0 terms.

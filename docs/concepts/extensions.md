@@ -1,4 +1,5 @@
 # Extensions
+<!-- ai-doc: category=concepts | tasks="Compare directory-discovered extension surfaces (actions, native adapters, floops) and why FloofClaw avoids dlopen" | tags="extensions, directory-discovery, plugin-surfaces" -->
 
 **Preconditions:** a built `bin/fclaw` (`make -j4`). Paths are relative to the
 repository root.

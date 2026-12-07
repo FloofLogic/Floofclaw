@@ -1,9 +1,11 @@
 # Project Layout (current runtime)
+<!-- ai-doc: category=getting-started | tasks="Locate source directories, runtime C files, workspace artifact paths, and the workspace_task_id_collision reset rule" | tags="project-layout, directory-map, workspace-task-id-collision, starting-fresh" -->
 
 **Preconditions:** none. Paths are relative to the repository root; run
 `make -j4` first only when you want the generated `bin/` artifacts.
 
 ## Top-level directories
+<!-- ai: id=layout-top-level | tasks="Map repository root folders: runtime/, adapters/, floops/, actions/, config/, scripts/, tools/, tests/, workspace/" | tags="top-level-dirs, repo-tree" -->
 
 - `runtime/` — the current C runtime: kernel, scheduler, gateway reactor, modules, support utilities. **One binary**: `bin/fclaw`.
 - `floops/` — shippable floop bundles. Each `floops/<name>/` contains `loop.json` plus the agents used by that loop.
@@ -18,6 +20,7 @@
   authoritative for runtime behavior.
 
 ## Adapter source layout
+<!-- ai: id=layout-adapters | tasks="Locate build-selected native adapters under adapters/ (ws, discord, irc, telegram)" | tags="adapter-layout, adapters-dir" -->
 
 Each directory is self-contained and statically linked. The build generates
 `build/adapter_registry.gen.c` from this listing, so nothing here is named in
@@ -40,6 +43,7 @@ adapters/
 ```
 
 ## Runtime source layout
+<!-- ai: id=layout-runtime | tasks="Locate C modules inside runtime/ (scheduler, reducers, bus, gateway, llm, secure, support)" | tags="runtime-layout, runtime-c-files" -->
 
 The runtime remains C-only and is split by responsibility. This is a selected
 ownership map rather than an exhaustive file inventory; current measured
@@ -64,7 +68,7 @@ runtime/
 ├── agent_errors.c               — classified agent error events
 ├── action_internal.h            — private action dispatch/validation contract
 ├── action_runner.c              — pending-action queue, action launch, terminal events
-├── action_runtime.c              — runtime-intrinsic actions (message, write_file, read_file, manage_codex, manage_claude)
+├── action_runtime.c              — runtime-intrinsic actions (message, write_file, read_file, work, affairs)
 ├── action_registry.c             — action.json registry, schemas, prompt docs
 ├── action_subprocess.c           — subprocess action launcher
 ├── action_events.c               — action lifecycle event emission
@@ -132,10 +136,9 @@ runtime/
 │   ├── http.c                   — libcurl easy mode (blocking, runs inside child)
 │   ├── mock.c                   — deterministic fixtures
 │   ├── normalize.c              — strict event normalization around raw model text
-│   ├── pricing.c                — dated token-price lookup and USD estimates
 │   ├── profile.c                — provider/profile resolution
 │   ├── request.c                — provider request construction
-│   ├── provider_limit.c         — local RPM/daily-call/daily-USD caps
+│   ├── provider_limit.c         — local RPM/daily-call/daily-token caps
 │   └── usage.c                  — token + latency tracking
 │
 ├── fjson_repair/
@@ -156,6 +159,7 @@ runtime/
 ```
 
 ## Runtime paths
+<!-- ai: id=layout-runtime-paths | tasks="Map workspace/ runs, bus inbox/processed, memory stores, logs, and .fclaw/run/ locks" | tags="workspace-paths, fclaw-run-dir" -->
 
 - `.fclaw/run/` — transient instance-control state: gateway pid and loop name,
   the runtime-owner lock, gateway status socket, and bus wake socket.
@@ -181,7 +185,7 @@ runtime/
   - `llm_usage.jsonl` — provider usage and latency records
   - `deliveries.jsonl` — channel delivery records
   - `rejected_events.jsonl` — envelopes rejected at intake
-  - `provider_limits/<provider>.json` — local RPM/daily-call/daily-USD reservation state, replaced atomically under the sibling `<provider>.json.lock` (never rewritten in place)
+  - `provider_limits/<provider>.json` — local RPM/daily-call/daily-token reservation state, replaced atomically under the sibling `<provider>.json.lock` (never rewritten in place)
   - `channels/<channel>.log` — per-channel transcript
 - `workspace/memory/memory.jsonl` — durable append-only memory records
 - `workspace/memory/memory.json` — derived recent memory state for listen-based agent input
@@ -200,6 +204,7 @@ runtime/
 - `config/llm_registry.json`, `config/model_profiles.json` — LLM config
 
 ## Starting fresh
+<!-- ai: id=layout-starting-fresh | tasks="Understand workspace_task_id_collision and reset disposable workspaces safely via fclaw clear --yes" | tags="starting-fresh, workspace-task-id-collision, fclaw-clear" -->
 
 The workspace has multiple coupled stores: `workspace/runs/`, task and task
 archive state, affair state, managed-operation state, memory, the bus, and
@@ -248,8 +253,10 @@ killed after writing copied actions, a copied floop, and the copied shipping
 registry leaves Git status unchanged.
 
 ## Key properties
+<!-- ai: id=layout-key-properties | tasks="Check routine test gate summary (make checks, make test) and opt-in live smoke invocation" | tags="layout-properties, test-gate-summary" -->
 
-- `make test` runs 44 unit cases, 195 integration cases, fixture-isolation and
+- `make checks` runs the zero-dependency C11 doc indexer (`tools/docs_index.c` via `scripts/docs-index.sh --check`) to enforce doc metadata, cold-start caps, internal links/anchors, and index parity.
+- `make test` runs `make checks`, 55 unit cases, 217 integration cases, fixture-isolation and
   public-interface contract probes, and one hermetic, mock-provider-backed
   smoke using local fixtures only.
 - `FCLAW_LIVE_SMOKE=1 make live-smoke` checks the opt-in real-provider path

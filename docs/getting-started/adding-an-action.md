@@ -1,4 +1,5 @@
 # Adding an action
+<!-- ai-doc: category=getting-started | tasks="Quickstart walkthrough for creating a new actions/ directory with action.json and run.sh" | tags="adding-an-action, custom-action" -->
 
 **Preconditions:** a built `bin/fclaw` (`make -j4`).
 

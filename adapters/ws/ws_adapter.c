@@ -2,7 +2,6 @@
  *
  * One nonblocking reactor module owns the local-client routes:
  *   GET /v1/health
- *   GET /v1/pulse
  *   GET /v1/usage
  *   GET /v1/usage/records
  *   GET /v1/cacheview/records
@@ -54,7 +53,6 @@
 #define WS_STREAM_FLUSH_MS 30ULL
 #define WS_MAX_INFLIGHT   64
 #define WS_TOKEN_CAP      8192
-#define WS_PULSE_CAP      (512U * 1024U)
 
 typedef enum {
   WSC_FREE,
@@ -546,27 +544,6 @@ static int handle_http_get(WsAdapter *a, WsConn *c, const char *path) {
     return start_record_route(a, c, path, 0);
   if (route_matches(path, "/v1/cacheview/records"))
     return start_record_route(a, c, path, 1);
-  if (strcmp(path, "/v1/pulse") == 0) {
-    char *body = (char *)malloc(WS_PULSE_CAP);
-    char projection_error[RT_MED] = "";
-    int rc;
-    if (!body)
-      return http_error(c, 500, "ALLOCATION_FAILED",
-                        "Pulse projection allocation failed.");
-    rc = rt_pulse_projection_json(
-        ".", (long long)timing_wall_ms(), 40, 25,
-        body, WS_PULSE_CAP, projection_error, sizeof(projection_error));
-    if (rc != 0) {
-      (void)rt_narrate("local client pulse projection failed: %s",
-                       projection_error[0] ? projection_error : "unknown");
-      free(body);
-      return http_error(c, 500, "PROJECTION_FAILED",
-                        "Pulse projection failed.");
-    }
-    rc = queue_http_response(c, 200, body);
-    free(body);
-    return rc;
-  }
   if (strcmp(path, a->path) == 0)
     return http_error(c, 426, "UPGRADE_REQUIRED",
                       "Use a WebSocket upgrade for this route.");

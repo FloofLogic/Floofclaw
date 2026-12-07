@@ -1,4 +1,5 @@
 # Executors and model profiles
+<!-- ai-doc: category=concepts | tasks="Choose and configure native, llm, and script agent executors plus model.ref profile lookup" | tags="executors, native-executor, llm-executor, script-executor" -->
 
 An agent chooses one of three executors in `agent.json`:
 
@@ -16,9 +17,11 @@ construct their input internally.
 
 Only an `llm` agent gets a rejected decision back. When the normalizer refuses
 its output, the phase re-runs as another provider call carrying the rejected
-response and the reason, bounded by `repair_attempts` (default 2). A `script`
-or `native` agent is deterministic, so a second identical turn buys nothing
-and the rejection is terminal. See
+response and the reason, bounded by `repair_attempts` (default 2). On
+structured HTTP requests (`NNN_<step>.llm_request.json`), repair keeps `system`
+and `tools` byte-identical and appends `[assistant, user]` turns to
+`messages[]`. A `script` or `native` agent is deterministic, so a second
+identical turn buys nothing and the rejection is terminal. See
 [Floops — LLM output repair](floops.md#llm-output-repair).
 
 ## Processor input
@@ -48,7 +51,8 @@ Neither form can send the model an instruction with nothing to act on.
 ## Model profiles
 
 LLM agents reference an entry in `config/model_profiles.json`. The profile
-loader consumes `id`, `provider`, `model`, optional `effort`, and optional
+loader consumes `id`, `provider`, `model`, optional `effort`, optional
+`tool_calling` (`"auto"`, `"native"`, or `"prompt"`), and optional
 `max_output_tokens`. The output limit defaults to 4096 and is bounded at
 16384 so the requested token budget cannot outrun the fixed 64 KiB response
 buffer (the transport separately enforces the actual byte cap).
@@ -61,7 +65,11 @@ explicitly implements them.
 ## Actions
 
 An agent's `actions` array resolves once through the runtime registry into a
-numeric authorization mask and its exact bootstrap presentation order.
+numeric authorization mask and its exact bootstrap presentation order. An
+optional `bootstrap_actions` subset limits the initial catalog and
+deterministically appends actions discovered via `action_list(name=...)` while
+keeping the bootstrap prefix byte-identical (see
+[Progressive tool discovery](actions.md#progressive-tool-discovery-bootstrap_actions)).
 `all_actions` fills the mask and expands at its configured position to every
 loaded action contract. The renderer does not deduplicate overlap with
 explicit entries; configuration owns that mistake. `action_list` can still

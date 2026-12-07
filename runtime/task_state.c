@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #define TASK_MAX_ITEMS 32
+#define TASK_WARN_ACTIVE_THRESHOLD 24
 /* Field caps sized per field from observed production data, not from one
  * uniform maximum -- 32 slots of RT_LARGE everywhere cost 681KB of BSS to
  * hold rows that average ~500 bytes. Headroom is set by each field's
@@ -195,7 +196,7 @@ int rt_task_is_event_type(const char *type) {
 static int load_store(TaskStore *st) {
   char *text = NULL;
   JsonRef root, tasks;
-  memset(st, 0, sizeof(*st));
+  st->count = 0;
   if (fs_read_text(RT_TASK_STATE_PATH, &text, FS_READ_TEXT_DEFAULT_CAP) != 0 || !text) return 0;
   if (json_ref_top_object(text, &root) != 0 ||
       json_ref_object_get_array(&root, "tasks", &tasks) != 0) {
@@ -206,6 +207,7 @@ static int load_store(TaskStore *st) {
     JsonRef item, arts, input;
     TaskItem *t = &st->items[st->count];
     if (json_ref_array_get(&tasks, i, &item) != 0 || item.type != JSON_REF_OBJECT) continue;
+    memset(t, 0, sizeof(*t));
     if (json_ref_object_get_string(&item, "task_id", t->task_id, sizeof(t->task_id)) != 0 ||
         json_ref_object_get_string(&item, "context_id", t->context_id, sizeof(t->context_id)) != 0 ||
         rt_task_json_status(&item, t->state, sizeof(t->state)) != 0 ||
@@ -974,9 +976,14 @@ int rt_task_apply_event(const char *type, const char *payload_json) {
   if (load_store(st) != 0) return task_store_release_result(-1);
   if (strcmp(type, "task_created") == 0) {
     if (st->count >= TASK_MAX_ITEMS &&
-        task_evict_oldest_terminal(st) != 0)
+        task_evict_oldest_terminal(st) != 0) {
+      (void)rt_narrate(
+          "task store full: %zu/%d active tasks; rejecting new task creation",
+          st->count, TASK_MAX_ITEMS);
       return task_store_release_result(-1);
+    }
     TaskItem *t = &st->items[st->count];
+    memset(t, 0, sizeof(*t));
     if (json_ref_object_get_string(&payload, "task_id", t->task_id, sizeof(t->task_id)) != 0 ||
         task_index_of(st, t->task_id) >= 0 ||
         json_ref_object_get_string(&payload, "context_id", t->context_id, sizeof(t->context_id)) != 0 ||
@@ -1011,6 +1018,17 @@ int rt_task_apply_event(const char *type, const char *payload_json) {
     else snprintf(t->artifacts, sizeof(t->artifacts), "[]");
     t->work_rev = t->work[0] ? 1 : 0;
     st->count++;
+    {
+      size_t active_count = 0;
+      for (size_t i = 0; i < st->count; ++i) {
+        if (!task_state_terminal(st->items[i].state)) active_count++;
+      }
+      if (active_count >= TASK_WARN_ACTIVE_THRESHOLD) {
+        (void)rt_narrate(
+            "task store nearing cap: %zu/%d active tasks; close finished tasks before the store fills",
+            active_count, TASK_MAX_ITEMS);
+      }
+    }
     return task_store_release_result(write_store(st));
   }
   if (json_ref_object_get_string(&payload, "task_id", task_id, sizeof(task_id)) != 0)

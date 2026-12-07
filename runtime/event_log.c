@@ -30,6 +30,7 @@ static int requires_sync_append(const char *type) {
           strcmp(type, "work_step_result") == 0 ||
           strcmp(type, "work_outcome") == 0 ||
           strcmp(type, "operation_result") == 0 ||
+          strcmp(type, "policy_resolved") == 0 ||
           strcmp(type, "task_working_memory_appended") == 0);
 }
 
@@ -203,6 +204,14 @@ static int append_event_unchecked(RtContext *ctx, const char *type,
         (void)rt_append_event_format(
             ctx, "error", "kernel", p, sizeof(p), 0,
             "{\"message\":\"operation event failed reducer\","
+            "\"type\":\"%s\",\"payload\":%s}", type, body);
+      }
+    } else if (rt_policy_is_event_type(type)) {
+      if (rt_policy_apply_event(type, body) != 0) {
+        char p[RT_LARGE];
+        (void)rt_append_event_format(
+            ctx, "error", "kernel", p, sizeof(p), 0,
+            "{\"message\":\"policy event failed reducer\","
             "\"type\":\"%s\",\"payload\":%s}", type, body);
       }
     }

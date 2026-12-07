@@ -1,4 +1,5 @@
 # Installation and Build
+<!-- ai-doc: category=getting-started | tasks="Build bin/fclaw from source on macOS or Linux, select FCLAW_ADAPTERS, MOCK_ONLY=1, and run make test" | tags="installation-and-build, build-from-source, mock-only, onboard" -->
 
 **Preconditions:** run these commands from the repository root on macOS or
 Linux with a C11 compiler and `make` installed. No account, API key, or network
@@ -63,8 +64,9 @@ git submodule update --init actions/common/web_read/_pluck
 
 ## Build
 
-Tagged releases provide a ready-built macOS arm64 archive; Linux installs
-build from source. See [Prebuilt binaries](prebuilt-binaries.md).
+Tagged releases provide ready-built macOS arm64 and static Linux x86_64 musl
+archives. Other targets build from source. See
+[Prebuilt binaries](prebuilt-binaries.md).
 Source builds remain:
 
 ```bash
@@ -113,11 +115,11 @@ enabling the bundled actions — run the guided wizard from the checkout root:
 ./scripts/onboard.sh
 ```
 
-It currently runs 49 unit cases, 203 integration cases, auxiliary contract
+It currently runs `make checks`, 55 unit cases, 217 integration cases, auxiliary contract
 probes, and the end-to-end smoke:
 
 - `tests/smoke_lookup_and_poem.sh` — runs a mock-backed lookup-and-poem prompt
-  through `openclaw` and a mock-backed delegated Frogger app prompt through
+  through `assistant` and a mock-backed delegated Frogger app prompt through
   `floofclaw`. The first path reads a committed local `example.com` fixture
   and blocks accidental `curl` use.
 

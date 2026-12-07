@@ -45,8 +45,8 @@
     }
   },
   "exec": [
-    "runtime",
-    "fc_manage_claude()"
+    "bash",
+    "run.sh"
   ],
   "config": [
     {
@@ -62,7 +62,7 @@
       "required": false
     }
   ],
-  "timeout_ms": 0,
+  "timeout_ms": 30000,
   "contract": "managed_operation",
   "default_timeout_ms": 1800000,
   "max_timeout_ms": 7200000

@@ -282,9 +282,9 @@ cat > workspace/fixtures/mcp_reply.json <<'J'
 {"calls":[{"name":"message","args":{"message":"MCP_E2E_REPLY"}},{"name":"task.update","args":{"task_id":"task_run_001_000002","state":"completed"}}]}
 J
 export LLM_MOCK_RESPONSE_PATHS="$PWD/workspace/fixtures/mcp_start.json:$PWD/workspace/fixtures/mcp_reply.json:$PWD/workspace/fixtures/mcp_reply.json"
-./bin/fclaw gateway start -a --floop openclaw >/dev/null
+./bin/fclaw gateway start -a --floop assistant >/dev/null
 gateway_running=1
-out="$(./bin/fclaw run --floop openclaw --text 'call the mcp echo tool')" || true
+out="$(./bin/fclaw run --floop assistant --text 'call the mcp echo tool')" || true
 printf '%s\n' "$out"
 grep -q 'MCP_E2E_REPLY' <<<"$out" || fail "the run did not reach the reply after the tool call"
 ./bin/fclaw gateway stop -a >/dev/null 2>&1; gateway_running=0
@@ -314,9 +314,9 @@ cat > config/floofclaw_config.json <<'CFG'
 CFG
 ./bin/fclaw clear -a --yes >/dev/null
 export LLM_MOCK_RESPONSE_PATHS="$PWD/workspace/fixtures/mcp_start.json:$PWD/workspace/fixtures/mcp_reply.json:$PWD/workspace/fixtures/mcp_reply.json"
-./bin/fclaw gateway start -a --floop openclaw >/dev/null
+./bin/fclaw gateway start -a --floop assistant >/dev/null
 gateway_running=1
-./bin/fclaw run --floop openclaw --text 'call the masked mcp tool' >/dev/null 2>&1 || true
+./bin/fclaw run --floop assistant --text 'call the masked mcp tool' >/dev/null 2>&1 || true
 ./bin/fclaw gateway stop -a >/dev/null 2>&1; gateway_running=0
 grep -Rq 'force_disabled' workspace/runs/*/event_log.jsonl ||
   fail "a masked generated action was not rejected as force_disabled"
@@ -338,12 +338,19 @@ cat > workspace/fixtures/mcp_badargs.json <<'J'
 {"calls":[{"name":"fix__echo","args":{"op":"start"}}]}
 J
 export LLM_MOCK_RESPONSE_PATHS="$PWD/workspace/fixtures/mcp_badargs.json:$PWD/workspace/fixtures/mcp_reply.json:$PWD/workspace/fixtures/mcp_reply.json"
-./bin/fclaw gateway start -a --floop openclaw >/dev/null
+./bin/fclaw gateway start -a --floop assistant >/dev/null
 gateway_running=1
-./bin/fclaw run --floop openclaw --text 'call echo with no text' >/dev/null 2>&1 || true
+./bin/fclaw run --floop assistant --text 'call echo with no text' >/dev/null 2>&1 || true
 ./bin/fclaw gateway stop -a >/dev/null 2>&1; gateway_running=0
-grep -Rq 'Missing required property' workspace/runs/*/event_log.jsonl ||
+# An LLM call is checked against the copied schema before its turn commits:
+# the refusal is an intake rejection fed to the agent's bounded repair, and
+# the invalid call never reaches the server.
+grep -q '"reason":"invalid_args".*fix__echo.*Missing required property' \
+    workspace/logs/rejected_events.jsonl ||
   fail "the tool's own required field was not enforced from the copied schema"
+if grep -Rq '"action":"fix__echo"' workspace/runs/*/event_log.jsonl; then
+  fail "a call that failed the copied schema was still committed"
+fi
 
 # ---- 12. the CLI verb --------------------------------------------------
 # `fclaw mcp` wraps the scripts so the operator entry point obeys the same
@@ -392,15 +399,16 @@ jq -e '.ok == true and .actions >= 2 and .env == "FIX_TOKEN"' /tmp/mcp_cli_s.$$ 
 # ---- 13. the kernel never learns the protocol -------------------------
 # The verb is a wrapper, so the binary contains the word. What it must never
 # contain is the protocol: no method names, no transport, no tool handling.
-if grep -rniEq 'jsonrpc|tools/(call|list)|notifications/initialized|mcpServers' \
-     runtime/ --include=*.c --include=*.h; then
-  grep -rniE 'jsonrpc|tools/(call|list)|notifications/initialized|mcpServers' \
-    runtime/ --include=*.c --include=*.h | head -5 >&2
+if find runtime -type f \( -name '*.c' -o -name '*.h' \) -exec \
+     grep -niEq 'jsonrpc|tools/(call|list)|notifications/initialized|mcpServers' {} +; then
+  find runtime -type f \( -name '*.c' -o -name '*.h' \) -exec \
+    grep -niE 'jsonrpc|tools/(call|list)|notifications/initialized|mcpServers' {} + | head -5 >&2
   fail "the MCP protocol reached the runtime; generation must keep it out"
 fi
 # The one file allowed to name MCP is the wrapper, and only to find the
 # scripts and print usage.
-stray="$(grep -rlniE '\bmcp' runtime/ --include=*.c --include=*.h |
+stray="$(find runtime -type f \( -name '*.c' -o -name '*.h' \) -exec \
+         grep -liE '\bmcp' {} + |
          grep -v 'runtime/mcp_cli.c' | grep -v 'runtime/main.c' || true)"
 [ -z "$stray" ] || fail "MCP leaked past the CLI wrapper into: $stray"
 # And the wrapper only ever hands off to the scripts.

@@ -1,4 +1,5 @@
 # Floops
+<!-- ai-doc: category=concepts | tasks="Author loop.json step profiles, agent.json packets, gates, listen blocks, and prompt templates" | tags="floops-concept, loop-json, agent-json, step-gates" -->
 
 A floop is a self-contained FloofClaw loop bundle. It is the unit you copy,
 share, and select at runtime.
@@ -23,8 +24,8 @@ The floop name is the directory name:
 
 ```bash
 ./bin/fclaw run -h --floop floofclaw --text "hello"
-./bin/fclaw gateway start -h --floop openclaw
-./bin/fclaw -i -h  # client of that gateway-owned openclaw runtime
+./bin/fclaw gateway start -h --floop assistant
+./bin/fclaw -i -h  # client of that gateway-owned assistant runtime
 ```
 
 When a command becomes the runtime owner and `--floop` is omitted, it reads
@@ -92,9 +93,12 @@ Beyond `steps`, a `loop.json` may declare generic execution options:
   managed-operation completion deadlines; the action's declared
   `default_timeout_ms`/`max_timeout_ms` policy still bounds it.
 
-Per step: `gate` (including the declarative
-`"event_kind:kind1,kind2"` form) and `non_critical` (step failure never
-fails the processed event).
+Per step: `gate` (including `"event_kind:kind1,kind2"`, `"no_message_delivered"`,
+`"after_message_result"`, and `&`-composed conjunctions such as
+`"event_kind:user_message,operation_result&no_message_delivered"`) and
+`non_critical` (step failure never fails the processed event). `no_message_delivered`
+lets a deterministic `script` step handle healthy or fast-path turns with zero
+LLM calls while waking a downstream `llm` step only when no reply was delivered.
 
 ### Gating a custom event kind
 
@@ -138,8 +142,12 @@ The kernel validates call intent, not the product meaning of a response. It
 does not classify a call set as a continuation or final answer. Any LLM output
 the ordinary normalizer rejects — a stray key beside `args`, a missing `name`,
 an unknown action, or invalid arguments — is preserved, and the phase re-runs
-as another ordinary provider call whose prompt names the rejection. The agent
-sets that bounded repair budget at the top level of `agent.json`:
+as another ordinary provider call whose prompt names the rejection. Unknown
+action ids and `args_schema` violations are checked against the loaded
+registry before the turn commits, and the repair prompt carries the exact
+schema errors (for example `{"path":"$.manage","code":"required"}`); the
+action runner still re-validates at execution. The agent sets that bounded
+repair budget at the top level of `agent.json`:
 
 ```json
 {
@@ -201,15 +209,18 @@ replace it.
 
 - `hello` — the fresh-clone default: a no-account mock conversation that proves
   setup and local execution without a provider key.
-- `floofclaw` — the full durable-concern manager loop: standing affairs with
-  scheduled reviews, detached background
-  work through the managed-operation contract, proactive messages. See
-  [the floofclaw floop](floofclaw_floop.md).
-- `openclaw` — one-main-agent coding/tool loop; managed action results return
-  to the same `main_claw` on later `operation_result` runs until it replies or
-  is blocked.
+- `floofclaw` — the flagship async assistant loop: answers immediately while a
+  5-tool progressive-discovery `work_manager` handles background work,
+  standing affairs with scheduled reviews (`review_close`), and proactive
+  results. See [the floofclaw floop](floofclaw_floop.md).
+- `assistant` — lean synchronous chat and tool loop with zero-LLM slash
+  commands (`/status`, `/affairs`, `/tasks`, `/policy`, `/help`), 7-tool
+  progressive discovery, auto-closing tasks, and quiet scheduled reviews.
+- `coder` — lean coding loop mixing deterministic `--dir` repo preflight with a
+  progressive-discovery coding agent.
+- `watchdog` — deterministic-first health/git watchdog (0 LLM calls on healthy
+  checks; AI triage only on failure).
 - `fast` — native `noop_agent` perf/test floop.
-- `companion` — conversational companion with concern extraction.
 - `thrash_cap` — cap-saturation harness profile, shipped for robustness tests
   rather than normal conversation.
 

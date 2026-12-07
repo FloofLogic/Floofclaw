@@ -151,7 +151,7 @@ static int counter_index(const AffairItem *a, const char *name) {
 static int load_store(AffairStore *st) {
   char *text = NULL;
   JsonRef root, affairs;
-  memset(st, 0, sizeof(*st));
+  st->count = 0;
   if (fs_read_text(AFFAIR_STATE_PATH, &text, FS_READ_TEXT_DEFAULT_CAP) != 0 || !text) return 0;
   if (json_ref_top_object(text, &root) != 0 ||
       json_ref_object_get_array(&root, "affairs", &affairs) != 0) {
@@ -164,6 +164,7 @@ static int load_store(AffairStore *st) {
     char raw_status[RT_SMALL] = "";
     if (json_ref_array_get(&affairs, i, &item) != 0 || item.type != JSON_REF_OBJECT)
       continue;
+    memset(a, 0, sizeof(*a));
     if (json_ref_object_get_string(&item, "affair_id", a->affair_id, sizeof(a->affair_id)) != 0 ||
         json_ref_object_get_string(&item, "context_id", a->context_id, sizeof(a->context_id)) != 0 ||
         json_ref_object_get_string(&item, "manage", a->manage, sizeof(a->manage)) != 0 ||

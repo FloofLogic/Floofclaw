@@ -80,12 +80,14 @@ int fc_list_directory(RtRun *r, const char *rid, const RtActionDef *def,
   return 0;
 }
 
-/* Resolve `path` (workspace-root-relative) into an absolute path that stays
- * under the run's workspace root. Returns 0 on success, sets out_err to a JSON
- * {"message":...} error object on failure. */
+/* Resolve `path` (project- or workspace-root-relative) into an absolute path
+ * that stays under the active target root: FCLAW_PROJECT_DIR when invoked
+ * outside FCLAW_ROOT or with --dir, else the run's workspace root. Returns 0
+ * on success, sets out_err to a JSON {"message":...} error object on failure. */
 int rt_action_resolve_workspace_path(const RtRun *r, const char *path,
                                   char *abs, size_t abs_len,
                                   char *out_err, size_t err_len) {
+  const char *project_dir = getenv("FCLAW_PROJECT_DIR");
   const char *runs;
   char root[PATH_MAX];
   char ws_abs[PATH_MAX];
@@ -95,25 +97,35 @@ int rt_action_resolve_workspace_path(const RtRun *r, const char *path,
     snprintf(out_err, err_len, "{\"message\":\"missing path\"}");
     return -1;
   }
-  if (!r || !r->ctx.run_dir[0] || !(runs = strstr(r->ctx.run_dir, "/runs/")) ||
-      runs == r->ctx.run_dir) {
-    snprintf(out_err, err_len, "{\"message\":\"workspace root unavailable\"}");
-    return -1;
-  }
-  if ((size_t)(runs - r->ctx.run_dir) >= sizeof(root)) {
-    snprintf(out_err, err_len, "{\"message\":\"workspace root too long\"}");
-    return -1;
-  }
-  memcpy(root, r->ctx.run_dir, (size_t)(runs - r->ctx.run_dir));
-  root[runs - r->ctx.run_dir] = '\0';
-  if (!realpath(root, ws_abs)) {
-    if (mkdir(root, 0755) != 0 && errno != EEXIST) {
-      snprintf(out_err, err_len, "{\"message\":\"workspace unavailable\"}");
+  if (project_dir && project_dir[0]) {
+    struct stat st;
+    if (!realpath(project_dir, ws_abs) || stat(ws_abs, &st) != 0 ||
+        !S_ISDIR(st.st_mode)) {
+      snprintf(out_err, err_len,
+               "{\"message\":\"FCLAW_PROJECT_DIR is not an accessible directory\"}");
       return -1;
     }
-    if (!realpath(root, ws_abs)) {
-      snprintf(out_err, err_len, "{\"message\":\"workspace unavailable\"}");
+  } else {
+    if (!r || !r->ctx.run_dir[0] || !(runs = strstr(r->ctx.run_dir, "/runs/")) ||
+        runs == r->ctx.run_dir) {
+      snprintf(out_err, err_len, "{\"message\":\"workspace root unavailable\"}");
       return -1;
+    }
+    if ((size_t)(runs - r->ctx.run_dir) >= sizeof(root)) {
+      snprintf(out_err, err_len, "{\"message\":\"workspace root too long\"}");
+      return -1;
+    }
+    memcpy(root, r->ctx.run_dir, (size_t)(runs - r->ctx.run_dir));
+    root[runs - r->ctx.run_dir] = '\0';
+    if (!realpath(root, ws_abs)) {
+      if (mkdir(root, 0755) != 0 && errno != EEXIST) {
+        snprintf(out_err, err_len, "{\"message\":\"workspace unavailable\"}");
+        return -1;
+      }
+      if (!realpath(root, ws_abs)) {
+        snprintf(out_err, err_len, "{\"message\":\"workspace unavailable\"}");
+        return -1;
+      }
     }
   }
   ws_len = strlen(ws_abs);

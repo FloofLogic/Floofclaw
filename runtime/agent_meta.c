@@ -97,11 +97,15 @@ int rt_agent_read_action_allowlist(const char *floop_name, const char *agent_id,
     if (text) free(text);
     meta->has_action_allowlist = executor && strcmp(executor, "llm") == 0;
     meta->action_count = 0;
+    meta->has_bootstrap_actions = 0;
+    meta->bootstrap_action_count = 0;
     return 0;
   }
   meta->has_action_allowlist = 1;
   meta->action_count = 0;
   meta->action_allow_mask = 0;
+  meta->has_bootstrap_actions = 0;
+  meta->bootstrap_action_count = 0;
   if (json_ref_array_size(&actions) > RT_MAX_ACTIONS) {
     if (err) snprintf(err, err_len,
                       "agent %s actions catalog exceeds registry maximum %d; "
@@ -159,6 +163,58 @@ int rt_agent_read_action_allowlist(const char *floop_name, const char *agent_id,
     }
     meta->action_ids[meta->action_count++] = def->runtime_id;
     meta->action_allow_mask |= UINT64_C(1) << def->runtime_id;
+  }
+  {
+    JsonRef bootstrap;
+    if (json_ref_object_get(&root, "bootstrap_actions", &bootstrap) == 0) {
+      if (bootstrap.type != JSON_REF_ARRAY) {
+        if (err) snprintf(err, err_len,
+                          "agent %s bootstrap_actions must be an array; fix: list authorized action ids in %s",
+                          agent_id, path);
+        free(text);
+        return -1;
+      }
+      if (json_ref_array_size(&bootstrap) > RT_MAX_ACTIONS) {
+        if (err) snprintf(err, err_len,
+                          "agent %s bootstrap_actions exceeds registry maximum %d; fix: trim bootstrap_actions in %s",
+                          agent_id, RT_MAX_ACTIONS, path);
+        free(text);
+        return -1;
+      }
+      meta->has_bootstrap_actions = 1;
+      meta->bootstrap_action_count = 0;
+      for (size_t i = 0; i < json_ref_array_size(&bootstrap); ++i) {
+        char id[RT_SMALL];
+        const RtActionDef *def;
+        if (json_ref_array_get(&bootstrap, i, &item) != 0 ||
+            json_ref_string_copy(&item, id, sizeof(id)) != 0 ||
+            !safe_action_id(id) || strcmp(id, "all_actions") == 0) {
+          if (err) snprintf(err, err_len,
+                            "agent %s has an invalid bootstrap_actions entry; fix: list explicit authorized action ids in %s",
+                            agent_id, path);
+          free(text);
+          return -1;
+        }
+        def = rt_action_registry_find(registry, id);
+        if (!def || !rt_agent_allows_action(meta, def)) {
+          if (err) snprintf(err, err_len,
+                            "agent %s bootstrap_actions entry %s is not authorized by actions; fix: add it to actions or remove it from bootstrap_actions in %s",
+                            agent_id, id, path);
+          free(text);
+          return -1;
+        }
+        for (size_t j = 0; j < meta->bootstrap_action_count; ++j) {
+          if (meta->bootstrap_action_ids[j] == def->runtime_id) {
+            if (err) snprintf(err, err_len,
+                              "agent %s lists duplicate bootstrap_actions entry %s; fix: remove the duplicate in %s",
+                              agent_id, id, path);
+            free(text);
+            return -1;
+          }
+        }
+        meta->bootstrap_action_ids[meta->bootstrap_action_count++] = def->runtime_id;
+      }
+    }
   }
   free(text);
   return 0;

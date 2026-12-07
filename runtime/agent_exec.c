@@ -1,7 +1,10 @@
 #include "agent_exec.h"
 #include "bus/bus.h"
 #include "floop.h"
+#include "action_coerce.h"
+#include "llm/request.h"
 #include "support/heap_guard.h"
+#include "support/json.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -180,11 +183,210 @@ static int render_prompt_vars(const char *raw, const char *json, const char *too
   return rc;
 }
 
+static int dyn_append_text(char **buf, size_t *cap, size_t *pos, const char *s);
+static int dyn_append_bytes(char **buf, size_t *cap, size_t *pos,
+                            const char *s, size_t n);
+
+static int dyn_append_json_string(char **buf, size_t *cap, size_t *pos,
+                                  const char *s) {
+  static const char hex[] = "0123456789abcdef";
+  const unsigned char *p = (const unsigned char *)(s ? s : "");
+  if (dyn_append_bytes(buf, cap, pos, "\"", 1U) != 0) return -1;
+  for (; *p; ++p) {
+    const char *esc = NULL;
+    char ctrl[6];
+    switch (*p) {
+      case '"':  esc = "\\\""; break;
+      case '\\': esc = "\\\\"; break;
+      case '\b': esc = "\\b"; break;
+      case '\f': esc = "\\f"; break;
+      case '\n': esc = "\\n"; break;
+      case '\r': esc = "\\r"; break;
+      case '\t': esc = "\\t"; break;
+      default: break;
+    }
+    if (esc) {
+      if (dyn_append_text(buf, cap, pos, esc) != 0) return -1;
+    } else if (*p < 0x20U) {
+      ctrl[0] = '\\'; ctrl[1] = 'u'; ctrl[2] = '0'; ctrl[3] = '0';
+      ctrl[4] = hex[*p >> 4]; ctrl[5] = hex[*p & 0x0fU];
+      if (dyn_append_bytes(buf, cap, pos, ctrl, sizeof(ctrl)) != 0) return -1;
+    } else {
+      if (dyn_append_bytes(buf, cap, pos, (const char *)p, 1U) != 0) return -1;
+    }
+  }
+  return dyn_append_bytes(buf, cap, pos, "\"", 1U);
+}
+
+static int is_action_id_char(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+static void record_discovered_id(const RtActionRegistry *actions,
+                                 const RtAgentMeta *meta,
+                                 const char *id,
+                                 unsigned char *out_ids,
+                                 size_t *out_count) {
+  const RtActionDef *def;
+  if (!actions || !meta || !id || !id[0] || !out_ids || !out_count) return;
+  if (*out_count >= RT_MAX_ACTIONS) return;
+  def = rt_action_registry_find(actions, id);
+  if (!def || def->force_disabled || !rt_agent_allows_action(meta, def)) return;
+  for (size_t i = 0; i < *out_count; ++i)
+    if (out_ids[i] == def->runtime_id) return;
+  out_ids[(*out_count)++] = def->runtime_id;
+}
+
+/* Deterministically extract authorized action IDs revealed by prior
+ * action_list(name=...) results inside the projected model input or event
+ * payload. Preserves encounter order and never bypasses action_allow_mask. */
+static void scan_discovered_actions(const RtActionRegistry *actions,
+                                    const RtAgentMeta *meta,
+                                    const char *haystack,
+                                    unsigned char *out_ids,
+                                    size_t *out_count) {
+  static const char *const prefixes[] = {
+    "Action contract ",
+    "\"discovered_action\":\"",
+    "\\\"discovered_action\\\":\\\""
+  };
+  if (!haystack || !*haystack || !actions || !meta || !meta->has_bootstrap_actions)
+    return;
+  for (size_t pi = 0; pi < sizeof(prefixes) / sizeof(prefixes[0]); ++pi) {
+    const char *p = haystack;
+    size_t plen = strlen(prefixes[pi]);
+    while ((p = strstr(p, prefixes[pi])) != NULL) {
+      char id[RT_SMALL];
+      size_t k = 0;
+      p += plen;
+      while (p[k] && is_action_id_char((unsigned char)p[k]) &&
+             k + 1U < sizeof(id)) {
+        id[k] = p[k];
+        k++;
+      }
+      id[k] = '\0';
+      if (k > 0U &&
+          ((pi == 0 && p[k] == ':') ||
+           (pi == 1 && p[k] == '"') ||
+           (pi == 2 && p[k] == '\\' && p[k + 1] == '"'))) {
+        record_discovered_id(actions, meta, id, out_ids, out_count);
+      }
+      p += k;
+    }
+  }
+}
+
+static void trim_trailing_ws(char *s) {
+  size_t n;
+  if (!s) return;
+  n = strlen(s);
+  while (n > 0U &&
+         (s[n - 1U] == ' ' || s[n - 1U] == '\t' ||
+          s[n - 1U] == '\r' || s[n - 1U] == '\n'))
+    s[--n] = '\0';
+}
+
+/* Write the structured v2 LLM request beside the flat fallback .input.json so
+ * HTTP providers get prompt-cacheable system/messages/tools while mock and
+ * tool_calling=prompt profiles keep using the flat text input. */
+static int write_structured_llm_request(const char *path,
+                                        const RtActionRegistry *actions,
+                                        const RtAgentMeta *agent_meta,
+                                        const char *prompt_text,
+                                        const char *model_input,
+                                        const char *available) {
+  static const char task_update_tool[] =
+      "{\"name\":\"task.update\","
+      "\"description\":\"Update an open task's terminal state (completed, failed, or cancelled).\","
+      "\"args\":{\"type\":\"object\",\"required\":[\"task_id\",\"state\"],"
+      "\"additionalProperties\":false,\"properties\":{"
+      "\"task_id\":{\"type\":\"string\",\"description\":\"Exact task_id in this context.\"},"
+      "\"state\":{\"type\":\"string\",\"enum\":[\"completed\",\"failed\",\"cancelled\"]}}}}";
+  char *system_text = NULL;
+  char *tools_compact = NULL;
+  char *doc = NULL;
+  size_t cap = 0, pos = 0;
+  int specialized_json_only = agent_meta &&
+      (agent_meta->conversational_payload_only ||
+       agent_meta->affair_extraction_context_only ||
+       agent_meta->memory_compaction_context_only);
+  int include_task_update = !specialized_json_only && agent_meta &&
+      agent_meta->listen_tasks &&
+      !agent_meta->autocomplete_message_task_on_send &&
+      !agent_meta->bind_task_open_work;
+  const RtActionDef *msg_def = actions ? rt_action_registry_find(actions, "message") : NULL;
+  int allow_text_message = !specialized_json_only && agent_meta &&
+      msg_def && !msg_def->force_disabled &&
+      rt_agent_allows_action(agent_meta, msg_def) &&
+      (!agent_meta->required_call[0] ||
+       strcmp(agent_meta->required_call, "message") == 0);
+  int rc = -1;
+
+  if (!path || !path[0]) return 0;
+  system_text = (char *)fc_xmalloc(RT_XL);
+  if (!system_text) goto done;
+  system_text[0] = '\0';
+  if (prompt_text && prompt_text[0]) {
+    int overflow = 0;
+    if (render_prompt_vars(prompt_text, "", "", system_text, RT_XL, &overflow) != 0)
+      goto done;
+    trim_trailing_ws(system_text);
+  }
+
+  if (specialized_json_only || !available || !available[0]) {
+    tools_compact = fc_xstrdup("[]");
+  } else {
+    JsonRef arr;
+    if (json_ref_from_text(available, &arr) == 0 && arr.type == JSON_REF_ARRAY)
+      tools_compact = json_ref_value_compact_dup(&arr);
+    else
+      tools_compact = fc_xstrdup("[]");
+  }
+  if (!tools_compact) goto done;
+
+  if (dyn_append_text(&doc, &cap, &pos, "{\"version\":2,\"system\":") != 0 ||
+      dyn_append_json_string(&doc, &cap, &pos, system_text) != 0 ||
+      dyn_append_text(&doc, &cap, &pos, ",\"messages\":[{\"role\":\"user\",\"content\":") != 0 ||
+      dyn_append_json_string(&doc, &cap, &pos, model_input ? model_input : "{}") != 0 ||
+      dyn_append_text(&doc, &cap, &pos, "}],\"tools\":") != 0)
+    goto done;
+  if (include_task_update) {
+    size_t tlen = strlen(tools_compact);
+    if (tlen >= 2U && tools_compact[0] == '[' && tools_compact[tlen - 1U] == ']') {
+      int empty = (tlen == 2U);
+      /* Place task.update before bootstrap/discovered tools so progressive
+       * discovery stays strictly append-only and preserves the cached prefix. */
+      if (dyn_append_text(&doc, &cap, &pos, "[") != 0 ||
+          dyn_append_text(&doc, &cap, &pos, task_update_tool) != 0 ||
+          (!empty && dyn_append_text(&doc, &cap, &pos, ",") != 0) ||
+          dyn_append_bytes(&doc, &cap, &pos, tools_compact + 1U, tlen - 1U) != 0)
+        goto done;
+    } else if (dyn_append_text(&doc, &cap, &pos, tools_compact) != 0) {
+      goto done;
+    }
+  } else if (dyn_append_text(&doc, &cap, &pos, tools_compact) != 0) {
+    goto done;
+  }
+  if (dyn_append_text(&doc, &cap, &pos, ",\"allow_text_message\":") != 0 ||
+      dyn_append_text(&doc, &cap, &pos, allow_text_message ? "true" : "false") != 0 ||
+      dyn_append_text(&doc, &cap, &pos, "}\n") != 0)
+    goto done;
+
+  rc = fs_write_text_atomic(path, doc);
+done:
+  fc_xfree(doc);
+  fc_xfree(tools_compact);
+  fc_xfree(system_text);
+  return rc;
+}
+
 static int build_agent_input(const RtContext *ctx, const char *agent_dir, const char *executor,
                             const RtActionRegistry *actions,
                             const RtAgentMeta *agent_meta,
                             const char *bound_task_id,
                             long long bound_work_rev,
+                            const char *llm_request_path,
                             char *out, size_t out_len,
                             char *err_code, size_t err_code_len,
                             char *err, size_t err_len) {
@@ -193,6 +395,8 @@ static int build_agent_input(const RtContext *ctx, const char *agent_dir, const 
   char *rendered_prompt = NULL;
   char *model_input = NULL;
   char *available = NULL;
+  unsigned char discovered_ids[RT_MAX_ACTIONS];
+  size_t discovered_count = 0U;
   const char *agent_id = agent_meta && agent_meta->id[0] ? agent_meta->id : "(unknown)";
   const char *failure_code = "agent_input_render_failed";
   int rc = -1;
@@ -218,8 +422,16 @@ static int build_agent_input(const RtContext *ctx, const char *agent_dir, const 
     rc = snprintf(out, out_len, "%s", model_input) >= (int)out_len ? -1 : 0;
     goto done;
   }
-  if (rt_action_render_available(actions, agent_meta,
-                                 available, RT_XL) != 0) {
+  if (agent_meta && agent_meta->has_bootstrap_actions) {
+    scan_discovered_actions(actions, agent_meta, model_input,
+                            discovered_ids, &discovered_count);
+    if (ctx && ctx->event_payload_json[0])
+      scan_discovered_actions(actions, agent_meta, ctx->event_payload_json,
+                              discovered_ids, &discovered_count);
+  }
+  if (rt_action_render_available_with_discovered(actions, agent_meta,
+                                                 discovered_ids, discovered_count,
+                                                 available, RT_XL) != 0) {
     if (err) snprintf(err, err_len,
                       "agent %s action catalog exceeds the %d-byte prompt "
                       "boundary; fix: shorten source action descriptions or "
@@ -317,6 +529,25 @@ static int build_agent_input(const RtContext *ctx, const char *agent_dir, const 
     rc = 0;
   }
 done:
+  if (rc == 0 && executor && strcmp(executor, "llm") == 0) {
+    size_t escaped_len = 0, cap = 0;
+    if (llm_prompt_check_budget(out, &escaped_len, &cap) != 0) {
+      rc = -1;
+      if (err) snprintf(err, err_len,
+                        "agent %s escaped prompt is %zu bytes, exceeding the "
+                        "%zu-byte request boundary; fix: shorten its prompt, "
+                        "listen input, or source action manifests",
+                        agent_id, escaped_len, cap);
+    } else if (llm_request_path && llm_request_path[0]) {
+      if (write_structured_llm_request(llm_request_path, actions, agent_meta,
+                                       prompt_text, model_input, available) != 0) {
+        rc = -1;
+        if (err) snprintf(err, err_len,
+                          "agent %s structured LLM request write failed",
+                          agent_id);
+      }
+    }
+  }
   if (rc != 0 && err_code && err_code_len)
     snprintf(err_code, err_code_len, "%s", failure_code);
   free(prompt_text);
@@ -771,7 +1002,8 @@ int rt_agent_normalize_output(RtContext *ctx, const RtStep *step,
     } else if (strcmp(name, "task.update") == 0) {
       if (!task_id[0] || !rt_task_reference_in_context(ctx->context_id, task_id)) {
         fc_xfree(args_raw);
-        rt_log_rejected_agent_event(step->target, "invalid_agent_call", "task.update requires existing task_id");
+        rt_log_rejected_agent_event(step->target, "invalid_agent_call",
+                                    "task.update requires existing task_id currently in tasks.active; omit task.update if the task is already completed or closed");
         return -1;
       }
       n = append_task_payload(item, sizeof(item), emitted ? "," : "",
@@ -965,6 +1197,9 @@ int rt_agent_prepare_invocation(RtContext *ctx, const char *floop_name, const Rt
   if (fs_mkdir_p(out_dir) != 0) return -1;
   seq = rt_agent_artifact_seq(ctx->run_dir, out->executor);
   snprintf(out->in_path,  sizeof(out->in_path),  "%s/%03d_%s.input.json", out_dir, seq, step->id);
+  if (strcmp(out->executor, "llm") == 0)
+    snprintf(out->llm_request_path, sizeof(out->llm_request_path),
+             "%s/%03d_%s.llm_request.json", out_dir, seq, step->id);
   snprintf(out->out_path, sizeof(out->out_path), "%s/%03d_%s.json",       out_dir, seq, step->id);
   snprintf(out->err_path, sizeof(out->err_path), "%s/%03d_%s.stderr",     out_dir, seq, step->id);
   if (bound_task_id) snprintf(out->bound_task_id, sizeof(out->bound_task_id), "%s", bound_task_id);
@@ -983,6 +1218,7 @@ int rt_agent_prepare_invocation(RtContext *ctx, const char *floop_name, const Rt
   }
   if (build_agent_input(ctx, out->agent_dir, out->executor, actions, agent_meta,
                         out->bound_task_id, out->bound_work_rev,
+                        out->llm_request_path,
                         out->input, sizeof(out->input),
                         out->prepare_error_code,
                         sizeof(out->prepare_error_code),
@@ -1013,8 +1249,80 @@ int rt_agent_append_output(RtContext *ctx, const RtStep *step,
                                       committed_out, committed_len);
 }
 
+/* Reject, before commit, a normalized action_request the action runner
+ * would refuse after commit for the same reason: an id the registry does
+ * not know, or args (after the runner's own primitive coercion) that fail
+ * the manifest's args_schema. The rejection names the action and the
+ * exact schema errors so a repair turn can fix the call. A call the runner
+ * refuses first for authority (force_disabled, not_allowed) is left to
+ * it, so that designed rejection keeps its reason; work-binding and
+ * permission checks also stay with the runner, which owns that state. */
+static int precheck_action_requests(const RtStep *step,
+                                    const RtAgentMeta *agent_meta,
+                                    const RtActionRegistry *actions,
+                                    const char *intent) {
+  JsonRef root, events, event, payload, args_ref;
+  size_t count;
+  if (!actions || !intent) return 0;
+  if (json_ref_top_object(intent, &root) != 0 ||
+      json_ref_object_get_array(&root, "events", &events) != 0)
+    return 0;
+  count = json_ref_array_size(&events);
+  for (size_t i = 0; i < count; ++i) {
+    char type[64] = "";
+    char action[RT_MED] = "";
+    char detail[RT_LARGE];
+    char errors[RT_LARGE] = "[]";
+    char message[RT_MED] = "";
+    const RtActionDef *def;
+    char *args;
+    size_t cap;
+    int invalid;
+    if (json_ref_array_get(&events, i, &event) != 0 ||
+        json_ref_object_get_string(&event, "type", type, sizeof(type)) != 0 ||
+        strcmp(type, "action_request") != 0 ||
+        json_ref_object_get_object(&event, "payload", &payload) != 0 ||
+        json_ref_object_get_string(&payload, "action", action,
+                                   sizeof(action)) != 0)
+      continue;
+    def = rt_action_registry_find(actions, action);
+    if (!def) {
+      snprintf(detail, sizeof(detail),
+               "action \"%s\" is not registered; call only an action "
+               "named in the available tools", action);
+      rt_log_rejected_agent_event(step->target, "unknown_action", detail);
+      return -1;
+    }
+    if (def->force_disabled || !rt_agent_allows_action(agent_meta, def))
+      continue;
+    {
+      char *raw = json_ref_object_get(&payload, "args", &args_ref) == 0
+                      ? json_ref_value_compact_dup(&args_ref) : NULL;
+      size_t raw_len = raw ? strlen(raw) : 2U;
+      cap = raw_len * 2U + 256U;
+      args = (char *)fc_xmalloc(cap);
+      if (!args) { fc_xfree(raw); return -1; }
+      snprintf(args, cap, "%s", raw ? raw : "{}");
+      fc_xfree(raw);
+    }
+    (void)rt_action_coerce_args(def->args_schema, args, cap);
+    invalid = rt_action_validate_args(def, args, errors, sizeof(errors),
+                                      message, sizeof(message)) != 0;
+    fc_xfree(args);
+    if (invalid) {
+      snprintf(detail, sizeof(detail),
+               "action \"%s\" args do not match its args_schema: %s",
+               action, errors);
+      rt_log_rejected_agent_event(step->target, "invalid_args", detail);
+      return -1;
+    }
+  }
+  return 0;
+}
+
 int rt_agent_append_output_file(RtContext *ctx, const RtStep *step,
                                 const char *executor, const RtAgentMeta *agent_meta,
+                                const RtActionRegistry *actions,
                                 const char *bound_task_id,
                                 long long bound_work_rev,
                                 const char *path,
@@ -1032,6 +1340,8 @@ int rt_agent_append_output_file(RtContext *ctx, const RtStep *step,
   rc = rt_agent_normalize_output(ctx, step, agent_meta, bound_task_id,
                                  bound_work_rev,
                                  output, intent, sizeof(intent));
+  if (rc == 0 && executor && strcmp(executor, "llm") == 0)
+    rc = precheck_action_requests(step, agent_meta, actions, intent);
   if (rc == 0)
     rc = rt_append_events_from_output(ctx, step->target,
                                       agent_meta && agent_meta->can_write_memory,

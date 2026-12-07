@@ -762,6 +762,32 @@ static int read_first_file_with_suffix(const char *dir_path, const char *suffix,
   return rc;
 }
 
+static int write_eager_all_actions_fixture(void) {
+  int rc = 0;
+  rc |= test_write_file("floops/eager_all_actions/loop.json",
+      "{\"version\":1,\"name\":\"eager_all_actions\","
+      "\"description\":\"Eager all_actions runtime fixture.\","
+      "\"one_pass\":true,\"serialize_contexts\":true,"
+      "\"steps\":["
+      "{\"id\":\"memory.before\",\"type\":\"agent\",\"agent\":\"memory\"},"
+      "{\"id\":\"main\",\"type\":\"agent\",\"agent\":\"main_claw\","
+      "\"gate\":\"event_kind:user_message,operation_result,affair_review\"},"
+      "{\"id\":\"dispatch\",\"type\":\"builtin\",\"builtin\":\"action_runner\"},"
+      "{\"id\":\"memory.after\",\"type\":\"agent\",\"agent\":\"memory\",\"non_critical\":true}]}\n");
+  rc |= test_write_file("floops/eager_all_actions/agents/memory/agent.json",
+      "{\"id\":\"memory\",\"executor\":\"native\",\"capabilities\":[\"memory\"],"
+      "\"recent\":20,\"listen\":[\"memory\"]}\n");
+  rc |= test_write_file("floops/eager_all_actions/agents/main_claw/agent.json",
+      "{\"id\":\"main_claw\",\"executor\":\"llm\","
+      "\"model\":{\"ref\":\"default_gemini_flash\"},"
+      "\"actions\":[\"all_actions\"],"
+      "\"listen\":[\"event\",\"memory\",\"tasks\",\"affairs\",\"usage\"]}\n");
+  rc |= test_write_file("floops/eager_all_actions/agents/main_claw/prompt.md",
+      "You are @{bot_name}.\n=== available tools ===\n{{tools}}\n"
+      "=== model input ===\n{{json}}\n=== right now ===\n@{now}\n");
+  return rc;
+}
+
 /* Shipped core web_fetch is an immediate managed operation. Its raw HTTP
  * status must not collide with the driver's reserved lifecycle status, and
  * exactly one correlated terminal envelope must be published. */
@@ -808,8 +834,9 @@ int core_web_fetch_terminal_publishes_one_correlated_operation_result(void) {
   (void)setenv("FCLAW_WEB_FETCH_CURL_ARGS", args_path, 1);
   (void)setenv("PATH", path_env, 1);
 
-  g = harness_gateway_init("openclaw");
-  rc |= expect(g != NULL, "openclaw floop loads for web_fetch");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
+  rc |= expect(g != NULL, "eager_all_actions floop loads for web_fetch");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(g, "tests", "fetch the local fixture") == 0,
                "publish web_fetch request");
@@ -4235,8 +4262,9 @@ int immediate_operations_forward_bounded_result_text(void) {
                "workspace/fixtures/optext_bash.json:"
                "workspace/fixtures/optext_final.json", 1);
 
-  g = harness_gateway_init("openclaw");
-  rc |= expect(g != NULL, "openclaw floop loads for result-text proof");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
+  rc |= expect(g != NULL, "eager_all_actions floop loads for result-text proof");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(g, "tests", "exercise result text") == 0,
                "publish result-text request");
@@ -4318,8 +4346,9 @@ int openclaw_action_list_discovers_wildcard_grant(void) {
                "workspace/fixtures/openclaw_discovery_4.json:"
                "workspace/fixtures/openclaw_discovery_5.json", 1);
 
-  g = harness_gateway_init("openclaw");
-  rc |= expect(g != NULL, "OpenClaw loads with action discovery enabled");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
+  rc |= expect(g != NULL, "eager_all_actions loads with action discovery enabled");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(g, "tests", "discover and inspect notes") == 0,
                "publish action-discovery request");
@@ -4628,7 +4657,8 @@ static int openclaw_call_level_task_id_binds_without_repair(void) {
                "workspace/fixtures/openclaw_shape_beside.json:"
                "workspace/fixtures/openclaw_shape_final.json", 1);
 
-  g = harness_gateway_init("openclaw");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
   rc |= expect(g != NULL, "OpenClaw loads for call-level task_id");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(g, "tests",
@@ -4703,7 +4733,8 @@ static int openclaw_stray_call_key_repair_names_the_key(void) {
                "workspace/fixtures/openclaw_shape_clean.json:"
                "workspace/fixtures/openclaw_shape_final.json", 1);
 
-  g = harness_gateway_init("openclaw");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
   rc |= expect(g != NULL, "OpenClaw loads for stray-key repair");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(g, "tests",
@@ -4785,7 +4816,8 @@ int openclaw_same_main_claw_completes_multi_tool_chain(void) {
                "workspace/fixtures/openclaw_chain_2.json:"
                "workspace/fixtures/openclaw_chain_3.json", 1);
 
-  g = harness_gateway_init("openclaw");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
   rc |= expect(g != NULL, "single-agent OpenClaw floop loads");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(
@@ -4885,7 +4917,8 @@ int openclaw_finalize_with_working_memory_is_not_semantically_rejected(void) {
   (void)setenv("LLM_MOCK_RESPONSE_PATHS",
                "workspace/fixtures/openclaw_final_with_memory.json", 1);
 
-  g = harness_gateway_init("openclaw");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
   rc |= expect(g != NULL, "OpenClaw loads without a semantic output contract");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(g, "tests", "answer and remember") == 0,
@@ -4998,6 +5031,103 @@ done:
   fx_restore_env("LLM_MOCK_RESPONSE_PATHS", saved_paths);
   fx_restore_env("FCLAW_MODEL_PROFILES", saved_profiles);
   return rc;
+}
+
+/* An action call the runner would refuse after commit — an unknown id, or
+ * args that fail the manifest's args_schema — is rejected before the turn
+ * commits, so the ordinary bounded repair can correct it. Nothing from the
+ * rejected decision is recorded as an action_request or executed. */
+static int repairs_precommit_action_rejection(const char *bad_calls,
+                                              const char *bad_action,
+                                              const char *reason,
+                                              const char *detail) {
+  char *saved_profiles = fx_capture_env("FCLAW_MODEL_PROFILES");
+  char *saved_paths = fx_capture_env("LLM_MOCK_RESPONSE_PATHS");
+  HarnessGateway *g = NULL;
+  char *logs = NULL, *deliveries = NULL;
+  char *repair_request = NULL, *rejection = NULL;
+  char bad[2048];
+  char committed_bad[256];
+  int rc = 0;
+
+  rc |= fx_reset();
+  snprintf(bad, sizeof(bad), "{\"calls\":[%s]}\n", bad_calls);
+  rc |= test_write_file("workspace/fc_chat_bad_action.json", bad);
+  rc |= test_write_file("workspace/fc_chat_clean.json",
+      "{\"calls\":[{\"name\":\"message\",\"args\":{"
+      "\"message\":\"PRECOMMIT_REPAIRED_REPLY\"}}]}\n");
+  (void)setenv("FCLAW_MODEL_PROFILES",
+               "tests/fixtures/smoke/model_profiles_mock.json", 1);
+  (void)setenv("LLM_MOCK_RESPONSE_PATHS",
+               "workspace/fc_chat_bad_action.json:"
+               "workspace/fc_chat_clean.json", 1);
+
+  g = harness_gateway_init("floofclaw");
+  rc |= expect(g != NULL, "default floofclaw floop loads");
+  if (!g) goto done;
+  rc |= expect(harness_gateway_publish(g, "tests", "hello there") == 0,
+               "publish a message the agent first answers with a bad call");
+  rc |= expect(drive_until_file_contains(
+                   g, "workspace/logs/deliveries.jsonl",
+                   "PRECOMMIT_REPAIRED_REPLY", 12000) == 0,
+               "the corrected output proceeds and replies");
+  drive_for_ms(g, 200);
+done:
+  if (g) harness_gateway_close(g);
+  logs = read_all_run_logs();
+  (void)test_read_file("workspace/logs/deliveries.jsonl", &deliveries);
+  (void)test_read_file("workspace/runs/run_001/provider_calls/002_request.json",
+                       &repair_request);
+  (void)test_read_file(
+      "workspace/runs/run_001/agent_outputs/001_chat.json.rejected.json",
+      &rejection);
+  rc |= expect(repair_request != NULL,
+               "a second provider call is the repair");
+  rc |= expect_substr(repair_request ? repair_request : "", reason,
+                      "the repair prompt names the rejection reason");
+  rc |= expect_substr(repair_request ? repair_request : "", detail,
+                      "the repair prompt carries the exact manifest/schema detail");
+  rc |= expect_substr(rejection ? rejection : "", "\"executed\":false",
+                      "the rejected decision is preserved unexecuted");
+  snprintf(committed_bad, sizeof(committed_bad), "\"action\":\"%s\"",
+           bad_action);
+  rc |= expect(count_substr(logs ? logs : "", committed_bad) == 0,
+               "the invalid call is never committed to the event log");
+  rc |= expect(count_substr(logs ? logs : "", "\"type\":\"action_rejected\"") == 0,
+               "nothing reaches the runner's post-commit rejection");
+  rc |= expect(count_substr(logs ? logs : "", "\"type\":\"run_failed\"") == 0,
+               "one bad call does not fail the run");
+  rc |= expect(count_substr(deliveries ? deliveries : "",
+                            "PRECOMMIT_REPAIRED_REPLY") == 1,
+               "the repaired reply is delivered exactly once");
+  free(rejection);
+  free(repair_request);
+  free(deliveries);
+  free(logs);
+  fx_restore_env("LLM_MOCK_RESPONSE_PATHS", saved_paths);
+  fx_restore_env("FCLAW_MODEL_PROFILES", saved_profiles);
+  return rc;
+}
+
+int floofclaw_precommit_repairs_unknown_action(void) {
+  return repairs_precommit_action_rejection(
+      "{\"name\":\"frobnicate\",\"args\":{\"x\":1}}", "frobnicate",
+      "unknown_action",
+      "action \"frobnicate\" is not registered");
+}
+
+int floofclaw_precommit_repairs_missing_required_argument(void) {
+  return repairs_precommit_action_rejection(
+      "{\"name\":\"affair_open\",\"args\":{\"review_in\":\"1h\"}}",
+      "affair_open", "invalid_args",
+      "{\"path\":\"$.manage\",\"code\":\"required\"");
+}
+
+int floofclaw_precommit_repairs_wrong_argument_type(void) {
+  return repairs_precommit_action_rejection(
+      "{\"name\":\"affair_open\",\"args\":{\"manage\":{\"what\":\"x\"}}}",
+      "affair_open", "invalid_args",
+      "{\"path\":\"$.manage\",\"code\":\"type\"");
 }
 
 /* The normalizer-repair budget is bounded, and exhausting it is terminal as
@@ -5116,7 +5246,8 @@ int openclaw_long_operation_result_reaches_same_main_claw(void) {
                "workspace/fixtures/openclaw_long_1.json:"
                "workspace/fixtures/openclaw_long_2.json", 1);
 
-  g = harness_gateway_init("openclaw");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
   rc |= expect(g != NULL, "OpenClaw floop loads for long-result proof");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(g, "tests", "inspect the long file") == 0,
@@ -5148,8 +5279,10 @@ done:
 }
 
 /* Ordinary managed failures and schema rejections are consequences the
- * model can reason about. Each returns through operation_result to the same
- * main_claw, which may explain, retry, or choose another tool. */
+ * model can reason about, and the same main_claw decides again with the
+ * exact reason. A failure returns through operation_result; a schema
+ * rejection is caught before the turn commits and returns through the
+ * bounded output repair, so the invalid call never runs. */
 int openclaw_managed_failure_and_rejection_return_to_main_claw(void) {
   char *saved_profiles = fx_capture_env("FCLAW_MODEL_PROFILES");
   char *saved_paths = fx_capture_env("LLM_MOCK_RESPONSE_PATHS");
@@ -5176,7 +5309,8 @@ int openclaw_managed_failure_and_rejection_return_to_main_claw(void) {
   (void)setenv("LLM_MOCK_RESPONSE_PATHS",
                "workspace/fixtures/openclaw_fail_1.json:"
                "workspace/fixtures/openclaw_fail_2.json", 1);
-  g = harness_gateway_init("openclaw");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
   rc |= expect(g != NULL, "OpenClaw floop loads for failure continuation");
   if (g) {
     rc |= expect(harness_gateway_publish(g, "tests", "read the missing file") == 0,
@@ -5223,7 +5357,8 @@ int openclaw_managed_failure_and_rejection_return_to_main_claw(void) {
   (void)setenv("LLM_MOCK_RESPONSE_PATHS",
                "workspace/fixtures/openclaw_reject_1.json:"
                "workspace/fixtures/openclaw_reject_2.json", 1);
-  g = harness_gateway_init("openclaw");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
   rc |= expect(g != NULL, "OpenClaw floop loads for rejection continuation");
   if (g) {
     rc |= expect(harness_gateway_publish(g, "tests", "try the invalid read") == 0,
@@ -5236,12 +5371,13 @@ int openclaw_managed_failure_and_rejection_return_to_main_claw(void) {
     g = NULL;
   }
   logs = read_all_run_logs();
-  rc |= test_read_file("workspace/logs/bus.jsonl", &bus);
+  rc |= test_read_file("workspace/runs/run_001/provider_calls/002_request.json",
+                       &bus);
   rc |= test_read_file("workspace/logs/deliveries.jsonl", &deliveries);
-  rc |= expect_substr(logs, "\"type\":\"action_rejected\"",
-                      "invalid enum records action_rejected truth");
-  rc |= expect_substr(bus, "Tool read_file was rejected",
-                      "rejection is returned as correlated operation_result text");
+  rc |= expect_no_substr(logs, "\"action\":\"read_file\"",
+                         "the invalid enum call is never committed or run");
+  rc |= expect_substr(bus, "invalid_args: action",
+                      "rejection is returned to main_claw as a repair");
   rc |= expect_substr(bus, "$.op",
                       "rejection consequence includes the invalid field path");
   rc |= expect_substr(bus, "Value is not in enum.",
@@ -5287,7 +5423,8 @@ int openclaw_main_claw_owns_affair_review(void) {
                "workspace/fixtures/openclaw_affair_1.json:"
                "workspace/fixtures/openclaw_affair_2.json", 1);
 
-  g = harness_gateway_init("openclaw");
+  rc |= write_eager_all_actions_fixture();
+  g = harness_gateway_init("eager_all_actions");
   rc |= expect(g != NULL, "OpenClaw floop loads for affair-review proof");
   if (!g) goto done;
   rc |= expect(harness_gateway_publish(g, "tests", "watch the single-claw proof") == 0,
@@ -5819,7 +5956,8 @@ int message_reply_of_six_kib_is_delivered_intact(void) {
                                   message ? message : "");
   (void)setenv("FCLAW_MODEL_PROFILES", "tests/fixtures/smoke/model_profiles_mock.json", 1);
   (void)setenv("LLM_MOCK_RESPONSE_PATHS", "workspace/fixtures/reply_6k.json", 1);
-  run_rc = harness_run("tests", "openclaw", "give me the long version",
+  rc |= write_eager_all_actions_fixture();
+  run_rc = harness_run("tests", "eager_all_actions", "give me the long version",
                        response, sizeof(response), run_id, sizeof(run_id));
   rc |= expect(run_rc == 0, "a 6,000-byte reply completes the run");
   rc |= expect(strlen(response) == 6000, "the reply arrives at its full length");
@@ -5858,7 +5996,8 @@ int message_reply_over_the_ceiling_is_refused_and_repaired(void) {
   (void)setenv("LLM_MOCK_RESPONSE_PATHS",
                "workspace/fixtures/reply_9k.json:"
                "workspace/fixtures/reply_short.json", 1);
-  run_rc = harness_run("tests", "openclaw", "give me the long version",
+  rc |= write_eager_all_actions_fixture();
+  run_rc = harness_run("tests", "eager_all_actions", "give me the long version",
                        response, sizeof(response), run_id, sizeof(run_id));
   rc |= expect(run_rc == 0, "the repaired reply completes the run");
   rc |= expect_substr(response, "SHORT-OK", "the shortened reply is what arrives");

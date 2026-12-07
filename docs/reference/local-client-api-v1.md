@@ -1,4 +1,5 @@
 # Local client API v1
+<!-- ai-doc: category=reference | tasks="Inspect loopback HTTP/WebSocket local client routes (/v1/fchat, /v1/usage, status, auth) for local apps" | tags="local-client-api, v1-fchat, loopback-http" -->
 
 FloofClaw exposes one authenticated, loopback-only listener for local app
 clients. It is deliberately a fixed route table, not a general HTTP server:
@@ -6,11 +7,16 @@ clients. It is deliberately a fixed route table, not a general HTTP server:
 | Method | Path | Response |
 |---|---|---|
 | `GET` | `/v1/health` | Process readiness, build identity, active work, and capabilities |
-| `GET` | `/v1/pulse` | The versioned Pulse read model |
 | `GET` | `/v1/usage` | Current usage-log-segment totals grouped by agent, profile, and model |
 | `GET` | `/v1/usage/records` | Chunked NDJSON over current usage ledger records |
 | `GET` | `/v1/cacheview/records?agent=<id>&n=<1..10>` | Chunked NDJSON over selected numbered provider-call artifacts |
 | `GET` + WebSocket upgrade | `/v1/fchat` | FloofClawWS `1.0` streamed chat |
+
+For workspace-wide dashboard status (affairs, tasks, operations, interleaved
+messages, and recent runs), read the durable files directly per
+[docs/reference/workspace-status.md](workspace-status.md) or use the standalone
+reference generator `app/pulse/generate.py`. The C gateway deliberately does
+not expose `/v1/pulse`.
 
 The listener uses `gateway.host` and `gateway.port`; `host` must be
 `127.0.0.1` or `localhost`. Enable it with `channels.ws.enabled: true`.
@@ -39,20 +45,13 @@ clients.
 All successful models contain `"schema_version": 1`.
 
 `/v1/health` contains `ready`, `running`, `pid`, `floop`, API and chat
-versions, active run/job counts, build version/revision, and capabilities.
-
-`/v1/pulse` is produced by the same C projection used by
-`app/pulse/generate.py`. It contains `generated_at`, `now_ms`, `bot_name`,
-gateway state, affairs, tasks and archive count, operations, interleaved
-messages, recent runs, warnings, and explicit collection/truncation limits.
-The default limit is 40 messages and 25 runs.
+versions, active run/job counts, build version/revision, and capabilities
+(`["chat_stream","resume","cancel","usage"]`).
 
 `/v1/usage` covers only the current `workspace/logs/llm_usage.jsonl` segment;
 rotated history is explicitly excluded. Its `rows` key is grouped by the
-complete `(agent, profile, provider, model)` tuple. Totals and rows include
-dated token-price estimates: `estimated_usd` is numeric only with complete
-pricing coverage, while the priced partial, priced/unpriced call counts, and
-`pricing_complete` remain explicit.
+complete `(agent, profile, provider, model)` tuple. Totals and rows carry
+token, character, and duration facts only; the runtime does not price them.
 
 The record routes use `Content-Type: application/x-ndjson` with chunked
 transfer. Their first line is a versioned `scope` record naming the active

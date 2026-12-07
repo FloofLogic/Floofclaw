@@ -1,4 +1,5 @@
 # IRC in two minutes
+<!-- ai-doc: category=getting-started | tasks="Build with FCLAW_ADAPTERS=irc and configure TLS/plaintext IRC channels, nick, and ops_channel narration" | tags="irc-setup, irc-adapter" -->
 
 **Preconditions:** build with OpenSSL for public TLS IRC, choose a unique nick,
 and choose either a public network/channel or a local IRC daemon. IRC needs no

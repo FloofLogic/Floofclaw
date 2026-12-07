@@ -1,0 +1,27 @@
+{
+  "id": "coder",
+  "executor": "llm",
+  "model": { "ref": "default_gemini_flash" },
+  "actions": [
+    "message",
+    "action_list",
+    "read_file",
+    "read_dir",
+    "write_file",
+    "apply_patch",
+    "bash",
+    "working_memory_append"
+  ],
+  "bootstrap_actions": [
+    "message",
+    "action_list",
+    "read_file",
+    "read_dir"
+  ],
+  "repair_attempts": 2,
+  "listen": [
+    "event",
+    "memory",
+    "tasks"
+  ]
+}

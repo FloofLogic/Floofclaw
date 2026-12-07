@@ -1,0 +1,6 @@
+{
+  "id": "work_ground",
+  "executor": "script",
+  "actions": ["working_memory_append"],
+  "listen": ["event", "tasks"]
+}

@@ -634,13 +634,17 @@ int rt_memory_maybe_request_compaction(RtContext *ctx, const RtAgentMeta *meta) 
 }
 
 int rt_memory_compaction_input_json(const RtContext *ctx, char *out, size_t out_len) {
-  if (!ctx || !out || out_len == 0 || !ctx->memory_compaction_json[0]) return -1;
+  if (!ctx || !out || out_len == 0 ||
+      !ctx->memory_compaction_json || !ctx->memory_compaction_json[0])
+    return -1;
   return snprintf(out, out_len, "%s\n", ctx->memory_compaction_json) >= (int)out_len ? -1 : 0;
 }
 
 int rt_memory_compaction_cutoff(const RtContext *ctx, char *out, size_t out_len) {
   JsonRef root;
-  if (!ctx || !out || out_len == 0 || !ctx->memory_compaction_json[0]) return -1;
+  if (!ctx || !out || out_len == 0 ||
+      !ctx->memory_compaction_json || !ctx->memory_compaction_json[0])
+    return -1;
   if (json_ref_first_object(ctx->memory_compaction_json, &root) != 0 ||
       json_ref_object_get_string(&root, "compact_through_message_id", out, out_len) != 0)
     return -1;

@@ -34,8 +34,6 @@ static const RuntimeActionEntry kRuntimeActions[] = {
   { "fc_read_file()", fc_read_file },
   { "fc_write_file()", fc_write_file },
   { "fc_rotate_file()", fc_rotate_file_intrinsic },
-  { "fc_manage_codex()", fc_manage_codex },
-  { "fc_manage_claude()", fc_manage_claude },
   { "fc_note_add()", fc_note_add },
   { "fc_counter_bump()", fc_counter_bump },
   { "fc_affair_close()", fc_affair_close },
@@ -214,9 +212,19 @@ static int fc_action_list(RtRun *r, const char *rid, const RtActionDef *def,
     fc_xfree(catalog);
     return -1;
   }
-  if (snprintf(result, result_len, "{\"text\":\"%s%s:\\n%s\"}",
-               name[0] ? "Action contract " : "Allowed action IDs",
-               name[0] ? name : "", escaped) >= (int)result_len) {
+  if (name[0]) {
+    if (snprintf(result, result_len,
+                 "{\"text\":\"Action contract %s:\\n%s\",\"discovered_action\":\"%s\"}",
+                 name, escaped, name) >= (int)result_len) {
+      snprintf(error, error_len,
+               "{\"message\":\"complete action_list result is too large\"}");
+      snprintf(result, result_len, "{}");
+      fc_xfree(escaped);
+      fc_xfree(catalog);
+      return -1;
+    }
+  } else if (snprintf(result, result_len, "{\"text\":\"Allowed action IDs:\\n%s\"}",
+                      escaped) >= (int)result_len) {
     snprintf(error, error_len,
              "{\"message\":\"complete action_list result is too large\"}");
     snprintf(result, result_len, "{}");

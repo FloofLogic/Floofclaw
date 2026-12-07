@@ -72,6 +72,12 @@ typedef enum {
  * (no event-log scanning). Scalar ids stay fixed-size; unbounded args
  * move as heap-owned compact JSON so large tool payloads do not get
  * truncated by the queue itself. Empty entries have request_id[0] == '\0'. */
+typedef enum {
+  RT_POLICY_UNCHECKED = 0,
+  RT_POLICY_GATE_RUNNING = 1,
+  RT_POLICY_ALLOWED = 2
+} RtPolicyState;
+
 typedef struct {
   char request_id[RT_SMALL];
   char source_agent[RT_SMALL];
@@ -82,6 +88,7 @@ typedef struct {
   long long work_rev;  /* trusted controller binding; 0 for ordinary calls */
   char trigger_event_id[RT_SMALL]; /* exact work consequence; empty for legacy */
   int  started;        /* action_started seen */
+  int  policy_state;   /* RtPolicyState */
   /* Managed-operation identity + capability, allocated by the runtime
    * before dispatch reaches the action. In-memory only: the durable
    * copies live in the operation store, and the token must never reach
@@ -144,6 +151,10 @@ typedef struct {
   /* A direct action CLI envelope owns only its pending effect. It uses the
    * active scheduler and registry but never walks product profile steps. */
   int action_cli_only;
+  /* In-flight policy gate capability (at most one gate job runs per run).
+   * Cleared immediately once the gate verdict is processed. */
+  char policy_pending_id[RT_SMALL];
+  char policy_pending_token[RT_OPERATION_TOKEN_HEX + 1];
 } RtRun;
 
 /* Scheduler ----------------------------------------------------------- */

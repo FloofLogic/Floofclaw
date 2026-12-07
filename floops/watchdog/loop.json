@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "name": "watchdog",
+  "description": "Deterministic-first health and repository watchdog. A fast script probe completes healthy checks with zero LLM calls; the progressive-discovery triage LLM wakes only when a check fails or returns a follow-up tool result.",
+  "one_pass": true,
+  "serialize_contexts": true,
+  "steps": [
+    {
+      "id": "probe",
+      "type": "agent",
+      "agent": "probe",
+      "gate": "event_kind:user_message,watchdog_check"
+    },
+    {
+      "id": "probe.dispatch",
+      "type": "builtin",
+      "builtin": "action_runner"
+    },
+    {
+      "id": "triage",
+      "type": "agent",
+      "agent": "triage",
+      "gate": "event_kind:user_message,watchdog_check,operation_result&no_message_delivered"
+    },
+    {
+      "id": "triage.dispatch",
+      "type": "builtin",
+      "builtin": "action_runner"
+    }
+  ]
+}

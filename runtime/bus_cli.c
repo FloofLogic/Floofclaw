@@ -193,7 +193,7 @@ static int do_publish(int argc, char **argv) {
     return publish_reject(&mode, "reserved_type",
                           "--type is in a runtime-owned namespace "
                           "(user_, action_, affair_, operation_, work_, "
-                          "task_, run_, memory_)",
+                          "task_, run_, memory_, policy_)",
                           BUS_CLI_VALIDATION);
   if (!channel[0] || strlen(channel) >= BUS_CHANNEL_MAX)
     return publish_reject(&mode, "invalid_channel",

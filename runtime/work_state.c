@@ -85,7 +85,8 @@ static int store_release(int result) {
 static int load_store(WorkStore *store) {
   char *text = NULL;
   JsonRef root, revisions, steps;
-  memset(store, 0, sizeof(*store));
+  store->revision_count = 0;
+  store->count = 0;
   if (fs_read_text(WORK_STATE_PATH, &text,
                    FS_READ_TEXT_DEFAULT_CAP) != 0 || !text)
     return 0;
@@ -108,6 +109,7 @@ static int load_store(WorkStore *store) {
       JsonRef repair_value;
       long long semantic_steps = 0;
       long long repair_attempts = 0;
+      memset(revision, 0, sizeof(*revision));
       if (json_ref_array_get(&revisions, i, &item) != 0 ||
           item.type != JSON_REF_OBJECT ||
           json_ref_object_get_string(&item, "task_id",
@@ -167,6 +169,7 @@ static int load_store(WorkStore *store) {
        store->count < WORK_STEP_MAX_ITEMS; ++i) {
     JsonRef item;
     WorkStep *step = &store->items[store->count];
+    memset(step, 0, sizeof(*step));
     if (json_ref_array_get(&steps, i, &item) != 0 ||
         item.type != JSON_REF_OBJECT ||
         json_ref_object_get_string(&item, "task_id", step->task_id,
@@ -241,25 +244,31 @@ static int append_escaped_field(char *out, size_t out_len, size_t *pos,
 
 static int write_store(const WorkStore *store) {
   char *out;
+  size_t out_cap;
   size_t pos = 0;
   int rc = -1;
-  out = (char *)fc_xmalloc(WORK_STATE_SERIALIZED_MAX);
+  if (store->revision_count == 0 && store->count == 0) {
+    if (fs_mkdir_p("workspace/memory/state") != 0) return -1;
+    return fs_write_text_atomic(WORK_STATE_PATH,
+                                "{\"revisions\":[],\"steps\":[]}\n");
+  }
+  out_cap = 64U + store->revision_count * 6144U + store->count * 32768U;
+  if (out_cap > WORK_STATE_SERIALIZED_MAX) out_cap = WORK_STATE_SERIALIZED_MAX;
+  out = (char *)fc_xmalloc(out_cap);
   if (!out) return -1;
   out[0] = '\0';
   if (fs_mkdir_p("workspace/memory/state") != 0 ||
-      rt_append_text(out, WORK_STATE_SERIALIZED_MAX,
-                     &pos, "{\"revisions\":[") != 0)
+      rt_append_text(out, out_cap, &pos, "{\"revisions\":[") != 0)
     goto done;
   for (size_t i = 0; i < store->revision_count; ++i) {
     const WorkRevision *revision = &store->revisions[i];
     char numbers[128];
-    if ((i && rt_append_text(out, WORK_STATE_SERIALIZED_MAX,
-                             &pos, ",") != 0) ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, "{") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+    if ((i && rt_append_text(out, out_cap, &pos, ",") != 0) ||
+        rt_append_text(out, out_cap, &pos, "{") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "context_id", revision->context_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "task_id", revision->task_id) != 0)
       goto done;
     snprintf(numbers, sizeof(numbers),
@@ -269,99 +278,94 @@ static int write_store(const WorkStore *store) {
              revision->work_rev, revision->parent_work_rev,
              revision->lineage_root_rev,
              revision->semantic_steps, revision->repair_attempts);
-    if (rt_append_text(out, WORK_STATE_SERIALIZED_MAX,
-                       &pos, numbers) != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+    if (rt_append_text(out, out_cap, &pos, numbers) != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "request_id", revision->request_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "action", revision->action) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "trigger_event_id",
                              revision->trigger_event_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "selected_event_id",
                              revision->selected_event_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, "}") != 0)
+        rt_append_text(out, out_cap, &pos, "}") != 0)
       goto done;
   }
-  if (rt_append_text(out, WORK_STATE_SERIALIZED_MAX,
-                     &pos, "],\"steps\":[") != 0)
+  if (rt_append_text(out, out_cap, &pos, "],\"steps\":[") != 0)
     goto done;
   for (size_t i = 0; i < store->count; ++i) {
     const WorkStep *step = &store->items[i];
     char numbers[96];
-    if ((i && rt_append_text(out, WORK_STATE_SERIALIZED_MAX,
-                             &pos, ",") != 0) ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, "{") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+    if ((i && rt_append_text(out, out_cap, &pos, ",") != 0) ||
+        rt_append_text(out, out_cap, &pos, "{") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "context_id", step->context_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "task_id", step->task_id) != 0)
       goto done;
     snprintf(numbers, sizeof(numbers), ",\"work_rev\":%lld,",
              step->work_rev);
-    if (rt_append_text(out, WORK_STATE_SERIALIZED_MAX,
-                       &pos, numbers) != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+    if (rt_append_text(out, out_cap, &pos, numbers) != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "request_id", step->request_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "action", step->action) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "trigger_event_id",
                              step->trigger_event_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "selected_args",
                              step->selected_args) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "handle", step->handle) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "status", step->status) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "selected_event_id",
                              step->selected_event_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "started_event_id",
                              step->started_event_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "result_event_id",
                              step->result_event_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "result_kind", step->result_kind) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "terminal_event_id",
                              step->terminal_event_id) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "terminal_kind", step->terminal_kind) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "repair_state", step->repair_state) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "detail", step->detail) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, ",") != 0 ||
-        append_escaped_field(out, WORK_STATE_SERIALIZED_MAX, &pos,
+        rt_append_text(out, out_cap, &pos, ",") != 0 ||
+        append_escaped_field(out, out_cap, &pos,
                              "terminal_detail",
                              step->terminal_detail) != 0 ||
-        rt_append_text(out, WORK_STATE_SERIALIZED_MAX, &pos, "}") != 0)
+        rt_append_text(out, out_cap, &pos, "}") != 0)
       goto done;
   }
-  if (rt_append_text(out, WORK_STATE_SERIALIZED_MAX,
-                     &pos, "]}\n") != 0)
+  if (rt_append_text(out, out_cap, &pos, "]}\n") != 0)
     goto done;
   rc = fs_write_text_atomic(WORK_STATE_PATH, out);
 done:
@@ -513,7 +517,8 @@ static void payload_detail(const char *payload_json,
   }
 }
 
-static int apply_revision_event(WorkStore *store, const RtContext *ctx,
+static int apply_revision_event(WorkStore *store,
+                                const char *fallback_context_id,
                                 const char *type, const JsonRef *payload) {
   char task_id[RT_SMALL] = "", context_id[RT_MED] = "";
   char kind[RT_SMALL] = "", origin[RT_SMALL] = "";
@@ -522,7 +527,7 @@ static int apply_revision_event(WorkStore *store, const RtContext *ctx,
   long long work_rev = 0, parent_rev = 0;
   int idx;
   WorkRevision *revision;
-  if (!store || !ctx || !type || !payload ||
+  if (!store || !fallback_context_id || !type || !payload ||
       json_ref_object_get_string(payload, "task_id",
                                  task_id, sizeof(task_id)) != 0 ||
       !task_id[0])
@@ -551,7 +556,7 @@ static int apply_revision_event(WorkStore *store, const RtContext *ctx,
   }
   if (work_rev <= 0) return -1;
   if (!context_id[0])
-    snprintf(context_id, sizeof(context_id), "%s", ctx->context_id);
+    snprintf(context_id, sizeof(context_id), "%s", fallback_context_id);
   idx = revision_index(store, task_id, work_rev);
   if (idx >= 0) {
     revision = &store->revisions[idx];
@@ -685,7 +690,7 @@ int rt_work_state_is_event_type(const char *type) {
           strcmp(type, "work_blocked") == 0);
 }
 
-static int apply_to_store(WorkStore *store, const RtContext *ctx,
+static int apply_to_store(WorkStore *store, const char *fallback_context_id,
                           const char *type, const char *payload_json,
                           const char *event_id) {
   JsonRef payload;
@@ -696,8 +701,8 @@ static int apply_to_store(WorkStore *store, const RtContext *ctx,
   long long work_rev = 0;
   int idx;
   WorkStep *step;
-  if (!store || !rt_work_state_is_event_type(type) || !ctx || !payload_json ||
-      !event_id || !*event_id ||
+  if (!store || !rt_work_state_is_event_type(type) || !fallback_context_id ||
+      !payload_json || !event_id || !*event_id ||
       json_ref_top_object(payload_json, &payload) != 0)
     return -1;
   (void)json_ref_object_get_string(&payload, "task_id",
@@ -713,10 +718,10 @@ static int apply_to_store(WorkStore *store, const RtContext *ctx,
   (void)json_ref_object_get_string(&payload, "context_id",
                                    context_id, sizeof(context_id));
   if (!context_id[0])
-    snprintf(context_id, sizeof(context_id), "%s", ctx->context_id);
+    snprintf(context_id, sizeof(context_id), "%s", fallback_context_id);
   if (strcmp(type, "task_created") == 0 ||
       strcmp(type, "task_updated") == 0)
-    return apply_revision_event(store, ctx, type, &payload);
+    return apply_revision_event(store, fallback_context_id, type, &payload);
 
   /* Ordinary actions and unbound legacy operations do not belong in the
    * work-controller ledger. */
@@ -777,8 +782,20 @@ static int apply_to_store(WorkStore *store, const RtContext *ctx,
         repair_source_idx = -1;
       }
     }
-    if (revision->semantic_steps >= RT_WORK_SEMANTIC_STEP_LIMIT)
+    int is_discovery = (strcmp(action, "action_list") == 0);
+    if (is_discovery) {
+      int discovery_steps = 0;
+      for (size_t di = 0; di < store->count; ++di) {
+        if (store->items[di].work_rev == work_rev &&
+            strcmp(store->items[di].task_id, task_id) == 0 &&
+            strcmp(store->items[di].action, "action_list") == 0)
+          discovery_steps++;
+      }
+      if (discovery_steps >= RT_WORK_SEMANTIC_STEP_LIMIT)
+        return -1;
+    } else if (revision->semantic_steps >= RT_WORK_SEMANTIC_STEP_LIMIT) {
       return -1;
+    }
     step = add_step(store);
     if (!step) return -1;
     snprintf(step->context_id, sizeof(step->context_id), "%s",
@@ -797,7 +814,8 @@ static int apply_to_store(WorkStore *store, const RtContext *ctx,
                "repair_attempt");
     snprintf(step->selected_event_id, sizeof(step->selected_event_id),
              "%s", event_id);
-    revision->semantic_steps++;
+    if (!is_discovery)
+      revision->semantic_steps++;
     snprintf(revision->request_id, sizeof(revision->request_id), "%s",
              request_id);
     snprintf(revision->action, sizeof(revision->action), "%s", action);
@@ -968,7 +986,7 @@ int rt_work_state_apply_event(const RtContext *ctx, const char *type,
   store = store_borrow();
   if (!store) return -1;
   if (load_store(store) != 0) return store_release(-1);
-  rc = apply_to_store(store, ctx, type, payload_json, event_id);
+  rc = apply_to_store(store, ctx->context_id, type, payload_json, event_id);
   if (rc == 0) rc = write_store(store);
   return store_release(rc);
 }
@@ -1264,45 +1282,55 @@ static int rebuild_run_compare(const void *left, const void *right) {
   return rebuild_compare(&a->number, &b->number);
 }
 
-static void rebuild_context(const char *run_name, RtContext *ctx) {
+static void rebuild_run_context_id(const char *run_name,
+                                   char *context_id, size_t context_id_len) {
   char path[PATH_MAX], *text = NULL;
   JsonRef root;
-  memset(ctx, 0, sizeof(*ctx));
-  snprintf(ctx->run_id, sizeof(ctx->run_id), "%s", run_name);
-  snprintf(ctx->run_dir, sizeof(ctx->run_dir),
-           "workspace/runs/%s", run_name);
-  if (snprintf(path, sizeof(path), "%s/runstate.json",
-               ctx->run_dir) >= (int)sizeof(path))
+  if (!context_id || context_id_len == 0) return;
+  context_id[0] = '\0';
+  if (snprintf(path, sizeof(path), "workspace/runs/%s/runstate.json",
+               run_name) >= (int)sizeof(path))
     return;
   if (fs_read_text(path, &text, FS_READ_TEXT_DEFAULT_CAP) == 0 && text &&
       json_ref_top_object(text, &root) == 0)
     (void)json_ref_object_get_string(&root, "context_id",
-                                     ctx->context_id,
-                                     sizeof(ctx->context_id));
+                                     context_id, context_id_len);
   free(text);
 }
 
+static int log_may_have_work_event(const char *text) {
+  return text &&
+         (strstr(text, "\"task_created\"") ||
+          strstr(text, "\"task_updated\"") ||
+          strstr(text, "\"action_") ||
+          strstr(text, "\"operation_") ||
+          strstr(text, "\"work_"));
+}
+
 int rt_work_state_rebuild_from_logs(void) {
-  WorkStore *store;
-  WorkRunName *runs = NULL;
-  RtContext *ctx = NULL;
+  enum { STACK_RUN_CAP = 64 };
+  WorkStore *store = NULL;
+  WorkRunName stack_runs[STACK_RUN_CAP];
+  WorkRunName *heap_runs = NULL;
+  WorkRunName *runs = stack_runs;
   char *payload_json = NULL;
   DIR *dir;
   struct dirent *entry;
   size_t count = 0;
   long long skipped = 0;
   int saved_errno = 0, rc = -1;
-  store = store_borrow();
-  if (!store) return -1;
-  if (load_store(store) != 0) goto done;
-  runs = (WorkRunName *)fc_xcalloc(WORK_REBUILD_RUN_CAP, sizeof(*runs));
-  ctx = (RtContext *)fc_xcalloc(1, sizeof(*ctx));
-  payload_json = (char *)fc_xmalloc(RT_XL);
-  if (!runs || !ctx || !payload_json) goto done;
   dir = opendir("workspace/runs");
   if (!dir) {
-    if (errno == ENOENT) rc = write_store(store);
-    goto done;
+    if (errno != ENOENT) return -1;
+    if (!fs_file_exists(WORK_STATE_PATH)) {
+      if (fs_mkdir_p("workspace/memory/state") != 0) return -1;
+      return fs_write_text_atomic(WORK_STATE_PATH,
+                                  "{\"revisions\":[],\"steps\":[]}\n");
+    }
+    store = store_borrow();
+    if (!store) return -1;
+    if (load_store(store) != 0) return store_release(-1);
+    return store_release(write_store(store));
   }
   errno = 0;
   {
@@ -1312,6 +1340,16 @@ int rt_work_state_rebuild_from_logs(void) {
       int number = 0;
       if (sscanf(entry->d_name, "run_%d", &number) != 1 || number < 1)
         continue;
+      if (count == STACK_RUN_CAP && !heap_runs) {
+        heap_runs = (WorkRunName *)fc_xcalloc(WORK_REBUILD_RUN_CAP,
+                                              sizeof(*heap_runs));
+        if (!heap_runs) {
+          saved_errno = ENOMEM;
+          break;
+        }
+        memcpy(heap_runs, stack_runs, sizeof(stack_runs));
+        runs = heap_runs;
+      }
       if (count < WORK_REBUILD_RUN_CAP) {
         runs[count].number = number;
         snprintf(runs[count].name, sizeof(runs[count].name), "%s",
@@ -1343,17 +1381,37 @@ int rt_work_state_rebuild_from_logs(void) {
   if (saved_errno == 0) saved_errno = errno;
   if (closedir(dir) != 0 && saved_errno == 0) saved_errno = errno;
   if (saved_errno != 0) {
+    fc_xfree(heap_runs);
     errno = saved_errno;
-    goto done;
+    return -1;
   }
+  if (count == 0 && !fs_file_exists(WORK_STATE_PATH)) {
+    fc_xfree(heap_runs);
+    if (fs_mkdir_p("workspace/memory/state") != 0) return -1;
+    return fs_write_text_atomic(WORK_STATE_PATH,
+                                "{\"revisions\":[],\"steps\":[]}\n");
+  }
+  store = store_borrow();
+  if (!store) {
+    fc_xfree(heap_runs);
+    return -1;
+  }
+  if (load_store(store) != 0) goto done;
   if (count > 1)
     qsort(runs, count, sizeof(runs[0]), rebuild_run_compare);
   for (size_t i = 0; i < count; ++i) {
-    char path[PATH_MAX], *text = NULL, *line;
-    rebuild_context(runs[i].name, ctx);
-    if (rt_event_log_path(ctx, path, sizeof(path)) != 0) continue;
+    char path[PATH_MAX], context_id[RT_MED] = "";
+    char *text = NULL, *line;
+    int context_loaded = 0;
+    if (snprintf(path, sizeof(path), "workspace/runs/%s/event_log.jsonl",
+                 runs[i].name) >= (int)sizeof(path))
+      continue;
     if (fs_read_text(path, &text, FS_READ_TEXT_DEFAULT_CAP) != 0 || !text)
       continue;
+    if (!log_may_have_work_event(text)) {
+      free(text);
+      continue;
+    }
     line = text;
     while (*line) {
       char *next = strchr(line, '\n');
@@ -1367,25 +1425,38 @@ int rt_work_state_rebuild_from_logs(void) {
           rt_work_state_is_event_type(type) &&
           json_ref_object_get_string(&event, "event_id", event_id,
                                      sizeof(event_id)) == 0 &&
-          json_ref_object_get_object(&event, "payload", &payload) == 0 &&
-          json_ref_value_copy(&payload, payload_json, RT_XL) == 0 &&
-          apply_to_store(store, ctx, type, payload_json, event_id) != 0) {
-        /* Replay sees a WINDOW of history, not all of it: run dirs older
-         * than the retention keep count are pruned, and the scan is capped
-         * at WORK_REBUILD_RUN_CAP. An event whose ancestor is outside that
-         * window cannot be applied and is not evidence of corruption — but
-         * aborting here left the ledger unwritten and the gateway unable to
-         * start at all, recoverable only by quarantining a run by hand
-         * (which frees a run number for reuse and risks
-         * workspace_task_id_collision). Skip the event, name it exactly, and
-         * keep rebuilding. The live path still rejects the same event,
-         * because there the store is complete and a rejection is real. */
-        skipped++;
-        (void)rt_narrate(
-            "work-step ledger rebuild: skipped %s %s in %s — its lineage is "
-            "outside the replayed window; the run's event log remains the "
-            "evidence",
-            type, event_id, runs[i].name);
+          json_ref_object_get_object(&event, "payload", &payload) == 0) {
+        if (!payload_json) {
+          payload_json = (char *)fc_xmalloc(RT_XL);
+          if (!payload_json) {
+            free(text);
+            goto done;
+          }
+        }
+        if (!context_loaded) {
+          rebuild_run_context_id(runs[i].name, context_id, sizeof(context_id));
+          context_loaded = 1;
+        }
+        if (json_ref_value_copy(&payload, payload_json, RT_XL) == 0 &&
+            apply_to_store(store, context_id, type, payload_json,
+                           event_id) != 0) {
+          /* Replay sees a WINDOW of history, not all of it: run dirs older
+           * than the retention keep count are pruned, and the scan is capped
+           * at WORK_REBUILD_RUN_CAP. An event whose ancestor is outside that
+           * window cannot be applied and is not evidence of corruption — but
+           * aborting here left the ledger unwritten and the gateway unable to
+           * start at all, recoverable only by quarantining a run by hand
+           * (which frees a run number for reuse and risks
+           * workspace_task_id_collision). Skip the event, name it exactly, and
+           * keep rebuilding. The live path still rejects the same event,
+           * because there the store is complete and a rejection is real. */
+          skipped++;
+          (void)rt_narrate(
+              "work-step ledger rebuild: skipped %s %s in %s — its lineage is "
+              "outside the replayed window; the run's event log remains the "
+              "evidence",
+              type, event_id, runs[i].name);
+        }
       }
       line = next + 1;
     }
@@ -1399,8 +1470,7 @@ int rt_work_state_rebuild_from_logs(void) {
   rc = write_store(store);
 done:
   fc_xfree(payload_json);
-  fc_xfree(ctx);
-  fc_xfree(runs);
+  fc_xfree(heap_runs);
   return store_release(rc);
 }
 

@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
+static int g_stop_pipe[2] = {-1, -1};
 
 /* Set when run_service() has completed the daemonize fork + stdout
  * redirect to GW_LOG_PATH. Read by the janitor's gateway.log
@@ -43,7 +44,45 @@ static volatile sig_atomic_t g_stop = 0;
 static int g_daemonized_to_gw_log = 0;
 int gateway_is_daemonized_stdout(void) { return g_daemonized_to_gw_log; }
 
-static void on_signal(int sig) { (void)sig; g_stop = 1; }
+static void on_signal(int sig) {
+  int saved = errno;
+  (void)sig;
+  g_stop = 1;
+  if (g_stop_pipe[1] >= 0) {
+    char b = 1;
+    ssize_t ignored = write(g_stop_pipe[1], &b, 1);
+    (void)ignored;
+  }
+  errno = saved;
+}
+
+static void close_stop_pipe(void) {
+  if (g_stop_pipe[0] >= 0) { close(g_stop_pipe[0]); g_stop_pipe[0] = -1; }
+  if (g_stop_pipe[1] >= 0) { close(g_stop_pipe[1]); g_stop_pipe[1] = -1; }
+}
+
+static void install_stop_signals(int include_sighup) {
+  struct sigaction sa;
+  close_stop_pipe();
+  if (pipe(g_stop_pipe) == 0) {
+    for (int i = 0; i < 2; ++i) {
+      int fl = fcntl(g_stop_pipe[i], F_GETFL, 0);
+      if (fl >= 0) (void)fcntl(g_stop_pipe[i], F_SETFL, fl | O_NONBLOCK);
+      (void)fcntl(g_stop_pipe[i], F_SETFD, FD_CLOEXEC);
+    }
+  } else {
+    g_stop_pipe[0] = -1;
+    g_stop_pipe[1] = -1;
+  }
+  g_stop = 0;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = on_signal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  (void)sigaction(SIGTERM, &sa, NULL);
+  (void)sigaction(SIGINT, &sa, NULL);
+  if (include_sighup) (void)sigaction(SIGHUP, &sa, NULL);
+}
 
 void gateway_install_signal_policy(void) {
   /* Socket peers disappear routinely. A closed peer must surface as EPIPE
@@ -225,8 +264,33 @@ static int read_loop(char *out, size_t out_len) {
 
 static int pid_alive(int pid) {
   if (pid <= 0) return 0;
-  if (kill(pid, 0) == 0) return 1;
-  return errno == EPERM;
+  if (kill(pid, 0) != 0) return errno == EPERM;
+#ifdef __linux__
+  {
+    /* In containers where PID 1 does not reap orphans, an exited daemon stays
+     * as a zombie ('Z') and kill(pid, 0) still returns 0. Treat zombie/dead
+     * states in /proc/<pid>/stat as exited so gateway_stop() never stalls. */
+    char path[64];
+    char buf[512];
+    int fd;
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+      ssize_t n = read(fd, buf, sizeof(buf) - 1);
+      close(fd);
+      if (n > 0) {
+        char *rp;
+        buf[n] = '\0';
+        rp = strrchr(buf, ')');
+        if (rp && rp[1] == ' ' &&
+            (rp[2] == 'Z' || rp[2] == 'X' || rp[2] == 'x')) {
+          return 0;
+        }
+      }
+    }
+  }
+#endif
+  return 1;
 }
 
 static int gateway_running(void) {
@@ -448,6 +512,7 @@ static int run_gateway_reactor(const char *loop_name, int poll_ms,
           "libcurl-devel / libcurl4-openssl-dev / brew install curl.\n");
 #endif
   fc_reactor_init(&reactor);
+  fc_reactor_set_stop_fd(&reactor, g_stop_pipe[0]);
   wake    = fc_bus_wake_module_create();
   jr      = fc_jobrunner_module_create(&scheduler->runner);
   intake  = fc_bus_intake_module_create(scheduler);
@@ -570,13 +635,11 @@ static int run_gateway_reactor(const char *loop_name, int poll_ms,
 static int run_service(const char *loop_name, int poll_ms) {
   int rc;
   gateway_install_signal_policy();
-  signal(SIGTERM, on_signal);
-  signal(SIGINT, on_signal);
-  signal(SIGHUP, on_signal); /* reload also stops the daemon for now */
-  g_stop = 0;
+  if (g_stop_pipe[0] < 0) install_stop_signals(1);
   printf("gateway: started loop=%s pid=%d poll=%dms\n", loop_name, getpid(), poll_ms);
   fflush(stdout);
   rc = run_gateway_reactor(loop_name, poll_ms, NULL, 1, 1);
+  close_stop_pipe();
   printf("gateway: stopping pid=%d\n", getpid());
   fflush(stdout);
   return rc;
@@ -607,14 +670,13 @@ int gateway_run_foreground(const char *loop_name, int human) {
     fprintf(stderr, "gateway: another runtime owner is active\n");
     return 1;
   }
+  install_stop_signals(0);
   if (write_gateway_owner_files(loop_name) != 0) {
     fprintf(stderr, "gateway: failed to write gateway owner files\n");
+    close_stop_pipe();
     gateway_owner_unlock(owner_fd);
     return 1;
   }
-  signal(SIGTERM, on_signal);
-  signal(SIGINT, on_signal);
-  g_stop = 0; /* arm: not stopping yet */
   colored = human && isatty(fileno(stdout));
   if (colored) {
     gateway_screen_enter(stdout);
@@ -641,6 +703,7 @@ int gateway_run_foreground(const char *loop_name, int human) {
     gateway_screen_leave(stdout);
   }
   clear_gateway_owner_files((int)getpid());
+  close_stop_pipe();
   gateway_owner_unlock(owner_fd);
   if (human) printf("gateway: stopped\n");
   else printf("{\"type\":\"gateway.stopped\",\"pid\":%d}\n", getpid());
@@ -720,9 +783,13 @@ int gateway_start(const char *loop_name, int human) {
       g_daemonized_to_gw_log = 1;
     }
   }
+  /* Arm signal handlers + self-pipe BEFORE publishing the PID file so a
+   * fast gateway stop immediately after start can never race past them. */
+  install_stop_signals(1);
   if (write_gateway_owner_files(loop_buf) != 0) _exit(1);
   run_service(loop_buf, poll_ms);
   clear_gateway_owner_files((int)getpid());
+  close_stop_pipe();
   gateway_owner_unlock(owner_fd);
   _exit(0);
 }
@@ -777,10 +844,21 @@ int gateway_stop(int human) {
     fprintf(stderr, "gateway: failed to signal pid %d\n", pid);
     return 1;
   }
-  for (int i = 0; i < 60; ++i) {
+  for (int i = 0; i < 120; ++i) {
+    int stopped;
     struct timespec ts = {0, 50 * 1000000L};
     nanosleep(&ts, NULL);
-    if (!pid_alive(pid)) {
+    stopped = !pid_alive(pid);
+    if (!stopped) {
+      /* Even if /proc is hidden and PID 1 does not reap zombies, the kernel
+       * releases GW_RUNTIME_OWNER_LOCK_PATH the instant the gateway exits. */
+      int owner_fd = gateway_owner_lock_try();
+      if (owner_fd >= 0) {
+        gateway_owner_unlock(owner_fd);
+        stopped = 1;
+      }
+    }
+    if (stopped) {
       clear_gateway_owner_files(pid);
       if (human) {
         fclaw_logo_print(stdout);
@@ -792,7 +870,7 @@ int gateway_stop(int human) {
       return 0;
     }
   }
-  fprintf(stderr, "gateway: pid %d did not exit in 3s\n", pid);
+  fprintf(stderr, "gateway: pid %d did not exit in 6s\n", pid);
   return 1;
 }
 

@@ -22,16 +22,20 @@ if [ -z "$workspace_root" ]; then
   printf '%s\n' '{"events":[],"result":{},"error":{"message":"FCLAW_WORKSPACE_ROOT is required"}}'
   exit 1
 fi
+target_root="${FCLAW_PROJECT_DIR:-$workspace_root}"
+if [ ! -d "$target_root" ]; then
+  printf '%s\n' '{"events":[],"result":{},"error":{"message":"FCLAW_PROJECT_DIR is not an accessible directory"}}'
+  exit 1
+fi
+
 sandbox_argv=""
 if [ "$(fclaw_sandbox_mode)" = "on" ]; then
-  if ! sandbox_argv="$(fclaw_sandbox_argv "$workspace_root")"; then
+  if ! sandbox_argv="$(fclaw_sandbox_argv "$target_root")"; then
     python3 -c 'import json,sys; print(json.dumps({"events":[],"result":{},"error":{"message":sys.argv[1]}}))' \
       "$(fclaw_sandbox_unavailable_message apply_patch)"
     exit 1
   fi
 fi
-export FCLAW_SANDBOX_ARGV="$sandbox_argv"
-export FCLAW_CMD_TIMEOUT_S="$(fclaw_action_timeout_s 30 5)"
 
 scratch="$(fclaw_sandbox_scratch "$workspace_root")" || {
   printf '%s\n' '{"events":[],"result":{},"error":{"message":"could not create the confined scratch directory"}}'
@@ -40,6 +44,17 @@ scratch="$(fclaw_sandbox_scratch "$workspace_root")" || {
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
 cleanup() { [ -n "${scratch:-}" ] && rm -rf "$scratch"; return 0; }
 trap cleanup EXIT
+
+if [ "$(fclaw_sandbox_mode)" = "on" ] && [ "$target_root" != "$workspace_root" ]; then
+  sandbox_argv="$(fclaw_sandbox_argv "$target_root" "$scratch")" || {
+    python3 -c 'import json,sys; print(json.dumps({"events":[],"result":{},"error":{"message":sys.argv[1]}}))' \
+      "$(fclaw_sandbox_unavailable_message apply_patch)"
+    exit 1
+  }
+fi
+export FCLAW_SANDBOX_ARGV="$sandbox_argv"
+export FCLAW_CMD_TIMEOUT_S="$(fclaw_action_timeout_s 30 5)"
+export FCLAW_TARGET_ROOT="$target_root"
 
 python3 - "$input" <<'PYEOF'
 import json, os, subprocess, sys, tempfile
@@ -51,14 +66,14 @@ cwd = args.get("cwd", ".")
 if not patch_text:
     print(json.dumps({"events": [], "result": {}, "error": {"message": "patch is required"}}))
     sys.exit(1)
-workspace_root = os.environ.get("FCLAW_WORKSPACE_ROOT", "")
-if not workspace_root:
+target_root = os.environ.get("FCLAW_TARGET_ROOT", "")
+if not target_root:
     print(json.dumps({"events": [], "result": {}, "error": {"message": "FCLAW_WORKSPACE_ROOT is required"}}))
     sys.exit(1)
 if os.path.isabs(cwd) or cwd.startswith("../") or "/../" in cwd:
     print(json.dumps({"events": [], "result": {}, "error": {"message": "cwd must be workspace-relative"}}))
     sys.exit(1)
-cwd_path = os.path.join(workspace_root, cwd)
+cwd_path = os.path.join(target_root, cwd)
 with tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False) as f:
     f.write(patch_text)
     patch_path = f.name

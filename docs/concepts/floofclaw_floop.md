@@ -1,4 +1,5 @@
 # The floofclaw floop
+<!-- ai-doc: category=concepts | tasks="Understand the flagship floofclaw floop: affairs, bound work revisions, managed operations, and four-manager routing" | tags="floofclaw-floop, affairs, review-manager, work-manager, result-manager" -->
 
 The floofclaw floop is the full shipped floop for durable, background concerns: the
 bot accepts long-running requests, keeps working while the user is
@@ -25,6 +26,7 @@ bot:  I can't continue: SPOTIFY_API_KEY is unavailable. Put it in the
 ```
 
 ## The Three Durable Things
+<!-- ai: id=three-durable-things | tasks="Compare Affair, Task (work_rev), and Attempt (operation handle) models" | tags="affair-model, task-work-rev, operation-attempt" -->
 
 1. **Affair** — a standing concern with one scheduling field,
    `next_review_at_ms`. The gateway's affair watcher publishes an
@@ -41,31 +43,46 @@ bot:  I can't continue: SPOTIFY_API_KEY is unavailable. Put it in the
    (`workspace/memory/state/operations.json`).
 
 ## The Loop
+<!-- ai: id=floofclaw-loop | tasks="Inspect step order and gating across preflight, chat_manager, review_manager, review_close, work_ground, work_manager, and result_manager" | tags="preflight, chat-manager, review-manager, work-manager, result-manager" -->
 
 ```text
-memory.before -> chat -> review -> admission.dispatch
-             -> work.select -> work.dispatch
+memory.before -> preflight -> preflight.dispatch
+             -> chat -> review -> admission.dispatch -> review.close
+             -> work.ground -> work.ground.dispatch -> work.select -> work.dispatch
              -> result -> result.dispatch
              -> memory.after -> memory.compact
 ```
 
-- `chat_manager` (LLM, gated `event_kind:user_message`) handles ordinary chat,
-  replies, opens concerns with `affair_open`, and queues bounded `work`.
-- `review_manager` (LLM, gated `event_kind:affair_review`) decides
-  whether to fetch a recorded source, add a note, defer, message, or close.
-  Data-returning fetches complete through a later `operation_result` run;
-  silence is the correct response to "nothing changed".
+- `preflight` (`script`, gated `event_kind:user_message,affair_review,policy_resolved`,
+  0 LLM tokens) answers instant slash commands (`/status`, `/affairs`, `/tasks`,
+  `/policy`, `/help`) directly from durable workspace projections, handles
+  `policy_resolved` allow/deny deterministically, and stamps `[now]` and
+  enabled `[tools]` into task `working_memory` so every LLM agent keeps a
+  byte-identical, prompt-cacheable `system` prefix.
+- `chat_manager` (LLM, gated `event_kind:user_message&no_message_delivered`)
+  handles ordinary chat immediately, opens standing concerns with `affair_open`,
+  and admits bounded `work` alongside an immediate acknowledgment reply so
+  conversation never stalls.
+- `review_manager` (LLM, gated `event_kind:affair_review&no_message_delivered`)
+  decides whether to delegate a live check via `work`, add a note, defer,
+  message, or close. Silence is the default when nothing changed; deterministic
+  `review.close` (`script`, 0 LLM tokens) guarantees the bounded review input
+  task closes even if the model omits `task.update`.
+- `work_ground` (`script`, gated `work_consequence`, 0 LLM tokens) stamps
+  `[now]` and dynamically discovered enabled worker tools onto each newly
+  admitted `work` task's `working_memory` once.
 - `work_manager` (LLM, gated `work_consequence`, bound via
   `bind_task: "open_work"`) advances the open work task one exact
-  revision at a time. The runtime, not the model, chooses the task and
-  revision; the manager must select exactly one ordinary action from its
-  ordered catalog, including `manage_codex`, `manage_claude`, or
-  `manage_hermes`. A working-memory sidecar alone is invalid. The manager
-  ends a revision only with an explicit `work_complete` or
-  `work_blocked`. A managed operation it starts detaches immediately —
-  the loop sleeps until the worker's completion claim (or the
-  deadline's timeout claim) re-enters as its own `operation_result`
-  run.
+  revision at a time. It declares `"actions": ["all_actions"]` with a 5-tool
+  `bootstrap_actions` core (`action_list`, `work_complete`, `work_blocked`,
+  `working_memory_append`, `note_add`) and promotes any enabled tool (including
+  `gcal`, `web_read`, `git_worktree`, `manage_claude`, `manage_codex`,
+  deployment-specific actions, and generated MCP tools) append-only on demand
+  via `action_list(op="start", name="...")` without consuming its 8-step
+  semantic execution budget. It ends a revision only with an explicit
+  `work_complete` or `work_blocked`. A managed operation it starts detaches
+  immediately — the loop sleeps until the worker's completion claim (or the
+  deadline's timeout claim) re-enters as its own `operation_result` run.
 - `result_manager` (LLM, gated `terminal_work_outcome`) routes terminal
   work outcomes to the user. A completed outcome carries both the
   controller's concise decision summary and the exact selected consequence
@@ -77,7 +94,7 @@ memory.before -> chat -> review -> admission.dispatch
   empty and note-only responses enter bounded output repair, then fail loudly
   through the existing run-failure delivery if repair is exhausted.
 - The dispatch steps are the ordinary `action_runner` builtin; every
-  manager's calls flow through one.
+  agent's calls flow through one.
 
 A custom floop may instead bind the native `workers` agent, which
 applies the mechanical attempt rule against the durable operation
@@ -100,6 +117,7 @@ no-blocker-retry-loop invariant, enforced with integer comparison, not
 prose interpretation.
 
 ## Profile options it uses
+<!-- ai: id=profile-options | tasks="Check loop.json options: one_pass, serialize_contexts, retry_attempts, operation_timeout_ms, gates" | tags="one-pass, serialize-contexts, retry-attempts, operation-timeout-ms" -->
 
 Declared in `loop.json`, all generic:
 
@@ -113,6 +131,7 @@ Declared in `loop.json`, all generic:
 | per-step `gate: "event_kind:a,b"` | step runs only for the listed triggering-event kinds (opaque tokens) |
 
 ## The Managed-Operation Contract
+<!-- ai: id=floop-managed-ops | tasks="Trace operation_driver record/admit/bound/publish flow for detached workers" | tags="operation-driver, completion-claim, timeout-claim" -->
 
 An action declares `"contract": "managed_operation"` plus its deadline
 policy (`default_timeout_ms`, optional `max_timeout_ms`) in its
@@ -155,6 +174,7 @@ Handler substitution is proven by tests: rebinding the workers phase
 from one fake adapter to another changes zero engine code.
 
 ## Actions it owns
+<!-- ai: id=floop-actions | tasks="Review the floofclaw floop action set: work, affair_open, note_add, defer, affair_close, web_read, message" | tags="affair-open, note-add, defer, affair-close, proactive-message" -->
 
 - `work` — mechanical create-or-revise of the durable work task.
   Single-work-task scope: revises the open work task when one exists,
@@ -175,18 +195,19 @@ from one fake adapter to another changes zero engine code.
   narration, not normal proactive message delivery.
 
 ## Listen blocks
+<!-- ai: id=listen-blocks | tasks="Check event, memory, affairs, tasks, and usage listen projections fed to managers" | tags="listen-blocks, memory-recall-cap" -->
 
 The three managers each declare `listen: ["event", "memory", "affairs",
 "tasks", "usage"]`:
 
 - `event` — the triggering envelope: kind, text, opaque payload.
-- `usage` — LLM calls/tokens and dated USD estimates per agent plus
-  worker-operation counts, so cost questions use measured usage and state
-  clearly when a provider/model has no configured price.
+- `usage` — LLM calls and tokens per agent plus worker-operation counts, so
+  usage questions use measured facts. The runtime does not price them.
 - `memory` recall is byte-bounded (clipped texts, oldest dropped) so a
   chatty tail can never blow the event budget.
 
 ## Conversation memory and legacy contexts
+<!-- ai: id=legacy-contexts | tasks="Understand per-route conversation context keys and inert pre-v0.28 shared context records" | tags="conversation-route-key, legacy-contexts" -->
 
 Current channel memory is keyed by the complete conversation route: adapter,
 channel or DM, and thread where the adapter supplies one. Compaction only
@@ -203,6 +224,7 @@ formerly shared history. New and active per-conversation contexts compact
 normally.
 
 ## Watching it run
+<!-- ai: id=watching-it-run | tasks="Monitor narration.jsonl via IRC ops_channel and app/pulse live board" | tags="ops-channel, narration-jsonl, pulse-board" -->
 
 - The channel configured by `channels.irc.ops_channel`: the runtime
   narrates reviews fired, workers started/finished, notes, defers,
@@ -213,6 +235,7 @@ normally.
   highlighted, and the message log with proactive messages starred.
 
 ## Prompt lessons that are now load-bearing
+<!-- ai: id=prompt-lessons | tasks="Review empirically learned prompt rules for small-model call envelopes and affair vs work split" | tags="prompt-lessons, affair-vs-work" -->
 
 Learned live, encoded across the manager prompts:
 

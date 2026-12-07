@@ -58,8 +58,10 @@ static int fd_write_all(int fd, const void *bytes, size_t len) {
 
 /* One loopback HTTP exchange: accept, read the request, answer with `body`
  * as application/json, exit. The port is chosen by the kernel. */
-static int spawn_one_json_response_server(const char *body, pid_t *pid_out,
-                                          unsigned *port_out) {
+static int spawn_one_status_response_server(const char *status_line,
+                                            const char *body,
+                                            pid_t *pid_out,
+                                            unsigned *port_out) {
   struct sockaddr_in address;
   socklen_t address_len = sizeof(address);
   int listener;
@@ -94,11 +96,11 @@ static int spawn_one_json_response_server(const char *body, pid_t *pid_out,
     (void)read(client, request, sizeof(request));
     header_len = snprintf(
         header, sizeof(header),
-        "HTTP/1.1 200 OK\r\n"
+        "HTTP/1.1 %s\r\n"
         "Content-Type: application/json\r\n"
         "Content-Length: %zu\r\n"
         "Connection: close\r\n\r\n",
-        strlen(body));
+        status_line, strlen(body));
     if (header_len < 0 || (size_t)header_len >= sizeof(header) ||
         fd_write_all(client, header, (size_t)header_len) != 0 ||
         fd_write_all(client, body, strlen(body)) != 0) {
@@ -113,6 +115,11 @@ static int spawn_one_json_response_server(const char *body, pid_t *pid_out,
   close(listener);
   *pid_out = pid;
   return 0;
+}
+
+static int spawn_one_json_response_server(const char *body, pid_t *pid_out,
+                                          unsigned *port_out) {
+  return spawn_one_status_response_server("200 OK", body, pid_out, port_out);
 }
 
 static int write_registry_fixture(const char *path, const char *providers_json) {
@@ -173,7 +180,7 @@ int provider_blocked_at_zero_rpm_writes_local_limit_artifacts(void) {
   return rc;
 }
 
-int provider_daily_usd_zero_blocks_before_external_dispatch(void) {
+int provider_daily_tokens_zero_blocks_before_external_dispatch(void) {
   char *saved_registry = capture_env_value("FCLAW_LLM_REGISTRY");
   LlmProfile profile;
   char response[LLM_RESP_MAX];
@@ -183,43 +190,43 @@ int provider_daily_usd_zero_blocks_before_external_dispatch(void) {
 
   rc |= test_reset_workspace();
   rc |= write_registry_fixture(
-      "workspace/test_registry_zero_usd.json",
+      "workspace/test_registry_zero_tokens.json",
       "    {\n"
-      "      \"id\": \"zero_usd_provider\",\n"
+      "      \"id\": \"zero_tokens_provider\",\n"
       "      \"kind\": \"openai_compat\",\n"
       "      \"url\": \"http://127.0.0.1:1/v1/chat/completions\",\n"
-      "      \"limits\": { \"daily_usd\": 0 }\n"
+      "      \"limits\": { \"daily_tokens\": 0 }\n"
       "    }");
   (void)setenv("FCLAW_LLM_REGISTRY",
-               "workspace/test_registry_zero_usd.json", 1);
+               "workspace/test_registry_zero_tokens.json", 1);
 
   memset(&profile, 0, sizeof(profile));
-  snprintf(profile.id, sizeof(profile.id), "zero_usd_profile");
-  snprintf(profile.provider, sizeof(profile.provider), "zero_usd_provider");
+  snprintf(profile.id, sizeof(profile.id), "zero_tokens_profile");
+  snprintf(profile.provider, sizeof(profile.provider), "zero_tokens_provider");
   snprintf(profile.model, sizeof(profile.model), "offline-model");
   profile.max_output_tokens = 128;
 
-  rc |= test_mkdir_p("workspace/runs/run_usd_zero");
-  rc |= expect(llm_call("workspace/runs/run_usd_zero", "hello",
+  rc |= test_mkdir_p("workspace/runs/run_tokens_zero");
+  rc |= expect(llm_call("workspace/runs/run_tokens_zero", "hello",
                         "tests-agent", &profile,
                         "{\"message\":\"hello\"}", response,
                         sizeof(response)) != 0,
-               "zero dollar cap fails before the loopback transport");
+               "zero token cap fails before the loopback transport");
   rc |= expect_file_not_exists(
-      "workspace/runs/run_usd_zero/provider_calls/001_raw_request.json");
+      "workspace/runs/run_tokens_zero/provider_calls/001_raw_request.json");
   rc |= test_read_file(
-      "workspace/runs/run_usd_zero/provider_calls/001_meta.json", &meta);
+      "workspace/runs/run_tokens_zero/provider_calls/001_meta.json", &meta);
   rc |= test_read_file(
-      "workspace/runs/run_usd_zero/provider_calls/001_raw_response.json", &raw);
+      "workspace/runs/run_tokens_zero/provider_calls/001_raw_response.json", &raw);
   rc |= expect_substr(meta, "\"local_limit_blocked\":true",
-                      "USD cap writes the standard local block flag");
-  rc |= expect_substr(meta, "\"local_limit_reason\":\"daily_usd\"",
-                      "USD cap reason survives in provider metadata");
+                      "token cap writes the standard local block flag");
+  rc |= expect_substr(meta, "\"local_limit_reason\":\"daily_tokens\"",
+                      "token cap reason survives in provider metadata");
   rc |= expect_substr(raw,
                       "\"error\":\"provider_budget_exceeded\"",
                       "raw response names the provider budget error");
-  rc |= expect_substr(raw, "\"reason\":\"daily_usd\"",
-                      "raw response names the daily USD boundary");
+  rc |= expect_substr(raw, "\"reason\":\"daily_tokens\"",
+                      "raw response names the daily token boundary");
 
   free(raw);
   free(meta);
@@ -370,11 +377,10 @@ int provider_limit_state_is_replaced_atomically_under_a_lock_file(void) {
 }
 
 /* The pre-dispatch reservation is a ceiling. Once the provider answers, the
- * ledger holds what the reported usage actually costs, so a $5 cap is no
- * longer spent by ~40 conservative ceilings. */
-int provider_daily_usd_reservation_settles_after_a_loopback_response(void) {
+ * ledger holds the tokens it actually reported, so a cap is not spent by
+ * conservative ceilings. */
+int provider_daily_tokens_reservation_settles_after_a_loopback_response(void) {
   char *saved_registry = capture_env_value("FCLAW_LLM_REGISTRY");
-  char *saved_pricing = capture_env_value("FCLAW_PRICING");
   char *saved_retries = capture_env_value("FCLAW_LLM_MAX_RETRIES");
   static const char body[] =
       "{\"choices\":[{\"message\":{\"content\":\"{\\\"ok\\\":true}\"}}],"
@@ -398,17 +404,11 @@ int provider_daily_usd_reservation_settles_after_a_loopback_response(void) {
            "      \"id\": \"settle_provider\",\n"
            "      \"kind\": \"openai_compat\",\n"
            "      \"url\": \"http://127.0.0.1:%u/v1/chat/completions\",\n"
-           "      \"limits\": { \"daily_usd\": 1.0 }\n"
+           "      \"limits\": { \"daily_tokens\": 100000 }\n"
            "    }",
            port);
   rc |= write_registry_fixture("workspace/test_registry_settle.json", providers);
-  rc |= test_write_file(
-      "workspace/test_pricing_settle.json",
-      "{\"models\":[{\"provider\":\"settle_provider\","
-      "\"model\":\"settle-model\",\"input\":0.1,"
-      "\"cached_input\":0.01,\"output\":0.2}]}\n");
   (void)setenv("FCLAW_LLM_REGISTRY", "workspace/test_registry_settle.json", 1);
-  (void)setenv("FCLAW_PRICING", "workspace/test_pricing_settle.json", 1);
   (void)setenv("FCLAW_LLM_MAX_RETRIES", "0", 1);
 
   memset(&profile, 0, sizeof(profile));
@@ -427,28 +427,27 @@ int provider_daily_usd_reservation_settles_after_a_loopback_response(void) {
                        &meta);
   rc |= expect_substr(meta, "\"budget_outcome\":\"settled\"",
                       "meta records that the reservation was settled");
-  rc |= expect_substr(meta, "\"budget_reserved_usd\":0.000107",
+  /* {"message":"hello"} = 19 bytes + 1024 allowance + 10 output tokens. */
+  rc |= expect_substr(meta, "\"budget_reserved_tokens\":1053",
                       "meta records the pre-dispatch ceiling");
-  rc |= expect_substr(meta, "\"budget_settled_usd\":0.000009",
-                      "meta records the priced actual cost");
+  rc |= expect_substr(meta, "\"budget_settled_tokens\":110",
+                      "meta records the reported input + output tokens");
   rc |= test_read_file("workspace/logs/provider_limits/settle_provider.json",
                        &state);
-  rc |= expect_substr(state, "\"day_usd_reserved_micros\":9",
-                      "the day ledger holds the actual cost after settlement");
+  rc |= expect_substr(state, "\"day_tokens_reserved\":110",
+                      "the day ledger holds the actual tokens after settlement");
 
   free(state);
   free(meta);
   restore_env_value("FCLAW_LLM_MAX_RETRIES", saved_retries);
-  restore_env_value("FCLAW_PRICING", saved_pricing);
   restore_env_value("FCLAW_LLM_REGISTRY", saved_registry);
   return rc;
 }
 
 /* A connection refused never reached the provider, so the reservation is
  * returned; the call-count limits still charge the attempt. */
-int provider_daily_usd_reservation_is_released_when_the_provider_is_unreachable(void) {
+int provider_daily_tokens_reservation_is_released_when_the_provider_is_unreachable(void) {
   char *saved_registry = capture_env_value("FCLAW_LLM_REGISTRY");
-  char *saved_pricing = capture_env_value("FCLAW_PRICING");
   char *saved_retries = capture_env_value("FCLAW_LLM_MAX_RETRIES");
   LlmProfile profile;
   char response[LLM_RESP_MAX];
@@ -463,15 +462,9 @@ int provider_daily_usd_reservation_is_released_when_the_provider_is_unreachable(
       "      \"id\": \"release_provider\",\n"
       "      \"kind\": \"openai_compat\",\n"
       "      \"url\": \"http://127.0.0.1:1/v1/chat/completions\",\n"
-      "      \"limits\": { \"daily\": 5, \"daily_usd\": 1.0 }\n"
+      "      \"limits\": { \"daily\": 5, \"daily_tokens\": 100000 }\n"
       "    }");
-  rc |= test_write_file(
-      "workspace/test_pricing_release.json",
-      "{\"models\":[{\"provider\":\"release_provider\","
-      "\"model\":\"release-model\",\"input\":0.1,"
-      "\"cached_input\":0.01,\"output\":0.2}]}\n");
   (void)setenv("FCLAW_LLM_REGISTRY", "workspace/test_registry_release.json", 1);
-  (void)setenv("FCLAW_PRICING", "workspace/test_pricing_release.json", 1);
   (void)setenv("FCLAW_LLM_MAX_RETRIES", "0", 1);
 
   memset(&profile, 0, sizeof(profile));
@@ -489,11 +482,11 @@ int provider_daily_usd_reservation_is_released_when_the_provider_is_unreachable(
                        &meta);
   rc |= expect_substr(meta, "\"budget_outcome\":\"released\"",
                       "meta records that the reservation was released");
-  rc |= expect_substr(meta, "\"budget_settled_usd\":0.000000",
+  rc |= expect_substr(meta, "\"budget_settled_tokens\":0",
                       "a released reservation settles to nothing");
   rc |= test_read_file("workspace/logs/provider_limits/release_provider.json",
                        &state);
-  rc |= expect_substr(state, "\"day_usd_reserved_micros\":0",
+  rc |= expect_substr(state, "\"day_tokens_reserved\":0",
                       "the day ledger no longer holds the ceiling");
   rc |= expect_substr(state, "\"day_count\":1",
                       "the attempt still counts against the daily call limit");
@@ -501,7 +494,98 @@ int provider_daily_usd_reservation_is_released_when_the_provider_is_unreachable(
   free(state);
   free(meta);
   restore_env_value("FCLAW_LLM_MAX_RETRIES", saved_retries);
-  restore_env_value("FCLAW_PRICING", saved_pricing);
   restore_env_value("FCLAW_LLM_REGISTRY", saved_registry);
+  return rc;
+}
+
+/* One capped call against a loopback provider that answers with
+ * `status_line` and no usage; returns the meta and day-ledger text. */
+static int run_capped_call_against_status(const char *status_line,
+                                          const char *provider_id,
+                                          char **meta_out,
+                                          char **state_out) {
+  static const char body[] = "{\"error\":{\"message\":\"fixture\"}}";
+  char *saved_registry = capture_env_value("FCLAW_LLM_REGISTRY");
+  char *saved_retries = capture_env_value("FCLAW_LLM_MAX_RETRIES");
+  LlmProfile profile;
+  char response[LLM_RESP_MAX];
+  char providers[1024];
+  char state_path[512];
+  pid_t server = -1;
+  unsigned port = 0;
+  int status = 0;
+  int rc = 0;
+
+  rc |= test_reset_workspace();
+  rc |= expect(spawn_one_status_response_server(status_line, body, &server,
+                                                &port) == 0,
+               "loopback provider starts");
+  snprintf(providers, sizeof(providers),
+           "    {\n"
+           "      \"id\": \"%s\",\n"
+           "      \"kind\": \"openai_compat\",\n"
+           "      \"url\": \"http://127.0.0.1:%u/v1/chat/completions\",\n"
+           "      \"limits\": { \"daily_tokens\": 100000 }\n"
+           "    }",
+           provider_id, port);
+  rc |= write_registry_fixture("workspace/test_registry_status.json", providers);
+  (void)setenv("FCLAW_LLM_REGISTRY", "workspace/test_registry_status.json", 1);
+  (void)setenv("FCLAW_LLM_MAX_RETRIES", "0", 1);
+
+  memset(&profile, 0, sizeof(profile));
+  snprintf(profile.id, sizeof(profile.id), "status_profile");
+  snprintf(profile.provider, sizeof(profile.provider), "%s", provider_id);
+  snprintf(profile.model, sizeof(profile.model), "status-model");
+  profile.max_output_tokens = 10;
+
+  rc |= test_mkdir_p("workspace/runs/run_status");
+  rc |= expect(llm_call("workspace/runs/run_status", "hello", "tests-agent",
+                        &profile, "{\"message\":\"hello\"}", response,
+                        sizeof(response)) != 0,
+               "the call fails on the provider's error status");
+  if (server > 0) (void)waitpid(server, &status, 0);
+  rc |= test_read_file("workspace/runs/run_status/provider_calls/001_meta.json",
+                       meta_out);
+  snprintf(state_path, sizeof(state_path),
+           "workspace/logs/provider_limits/%s.json", provider_id);
+  rc |= test_read_file(state_path, state_out);
+
+  restore_env_value("FCLAW_LLM_MAX_RETRIES", saved_retries);
+  restore_env_value("FCLAW_LLM_REGISTRY", saved_registry);
+  return rc;
+}
+
+/* A definite refusal (here 401) means the provider never ran the request,
+ * so its daily-token reservation is returned; the attempt still counts. */
+int provider_daily_tokens_reservation_is_released_on_a_definite_refusal(void) {
+  char *meta = NULL;
+  char *state = NULL;
+  int rc = run_capped_call_against_status("401 Unauthorized",
+                                          "refused_provider", &meta, &state);
+  rc |= expect_substr(meta, "\"budget_outcome\":\"released\"",
+                      "a 401 releases the reservation");
+  rc |= expect_substr(meta, "\"budget_settled_tokens\":0",
+                      "a refused request settles to nothing");
+  rc |= expect_substr(state, "\"day_tokens_reserved\":0",
+                      "the day ledger no longer holds the ceiling");
+  free(state);
+  free(meta);
+  return rc;
+}
+
+/* A 5xx is ambiguous — the provider may have run and billed the request —
+ * so the reservation stands. */
+int provider_daily_tokens_reservation_is_kept_on_an_ambiguous_server_error(void) {
+  char *meta = NULL;
+  char *state = NULL;
+  int rc = run_capped_call_against_status("500 Internal Server Error",
+                                          "ambiguous_provider", &meta, &state);
+  rc |= expect_substr(meta, "\"budget_outcome\":\"kept\"",
+                      "a 500 keeps the reservation");
+  rc |= expect(state && strstr(state, "\"day_tokens_reserved\":0,") == NULL &&
+                   strstr(state, "\"day_tokens_reserved\":0}") == NULL,
+               "the day ledger still holds the ceiling");
+  free(state);
+  free(meta);
   return rc;
 }

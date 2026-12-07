@@ -1,4 +1,5 @@
 # Task feature
+<!-- ai-doc: category=contracts | tasks="Binding durable task envelope, lifecycle transitions, 32-slot task closing rule, work controllers, and projection" | tags="task-feature, tasks-json, autocomplete-message-task, work-controller" -->
 
 FloofClaw tasks are compact durable work contracts. They record the request,
 the work to perform, how completion is judged, and reducer-owned progress.
@@ -6,6 +7,7 @@ Tasks are state, not an execution engine: agents propose calls and the runtime
 commits task events.
 
 ## Envelope
+<!-- ai: id=task-envelope | tasks="Inspect durable task JSON fields: task_id, kind, state, work_rev, working_memory, external, artifacts" | tags="task-envelope, task-fields, working-memory" -->
 
 ```json
 {
@@ -52,6 +54,7 @@ is appended. It belongs to the task rather than a work revision, so revisions
 preserve it. The runtime does not interpret its contents.
 
 ## Lifecycle
+<!-- ai: id=task-lifecycle | tasks="Check task states, input task closure rules (autocomplete_message_task_on_send), and 32-slot store cap" | tags="task-lifecycle, autocomplete-message-task-on-send, task-slot-cap" -->
 
 Stored statuses are `open`, `working`, `blocked`, `completed`, `failed`, and
 `canceled`. `completed`, `failed`, and `canceled` are terminal. The current
@@ -78,7 +81,8 @@ input task closes in exactly four ways:
 
 1. **The agent says so.** `task.update` with `state: "completed"` for the
    exact `task_id`. This is the rule for an agent that does the work itself
-   across several event runs (`openclaw`, `truly_openclaw`): it keeps the
+   across several event runs without `autocomplete_message_task_on_send`
+   (for example `coder`): it keeps the
    ask open while it emits managed actions and closes it when its response
    is final. The agent's prompt owns that decision; the kernel does not judge
    whether a valid set of calls looks like a continuation or a final answer.
@@ -91,8 +95,9 @@ input task closes in exactly four ways:
    A successful `message` send completes the bound input task. This is the
    rule for an agent whose reply *is* the answer and whose work, if any,
    lives in its own `work` task with its own lifecycle (`floofclaw`'s
-   `chat_manager`, `hello`, `companion`). Review turns in `floofclaw` use
-   rule 1 instead: the review prompt ends every turn with `task.update`.
+   `chat_manager`, `assistant`, `hello`, and deterministic `preflight` steps).
+   Review turns in `floofclaw` and `assistant` also run a deterministic
+   `review.close` safeguard so bounded reviews never leak open tasks.
 3. **The run fails or is canceled.** The engine stamps `task_failed` /
    `task_canceled` on the open message task the run was responsible for:
    the one born in that run, and — for a continuation run started by a
@@ -135,6 +140,7 @@ that would exceed it fails without committing the append event or changing
 the existing value.
 
 ## Authority
+<!-- ai: id=task-authority | tasks="Verify which task fields are runtime/reducer-owned vs model-writable" | tags="task-authority, reducer-owned-fields" -->
 
 The runtime owns task IDs, context IDs, timestamps, source, event ordering,
 work revisions, and lifecycle transitions. Agents own intent such as `work`
@@ -142,6 +148,7 @@ and `done_when`; actions own only result and error bodies. Agents may refer to
 runtime-supplied IDs but may not mint or overwrite them.
 
 ## Work controllers and managed operations
+<!-- ai: id=work-controllers | tasks="Check bind_task open_work binding, work_steps lineage, work_complete/work_blocked, and selected results" | tags="bind-task, work-steps, work-complete, work-blocked" -->
 
 The `work` action creates or revises the context's work task. A fixed native
 workers phase may start a configured managed operation at the current
@@ -185,6 +192,7 @@ error/reason context may still be attached to the task as diagnostic evidence;
 that narrow path is not a general result channel.
 
 ## Projection
+<!-- ai: id=task-projection | tasks="Inspect active vs archived task projection rules and tasks_archive.jsonl" | tags="task-projection, tasks-archive" -->
 
 Agents that declare `listen: ["tasks"]` receive a bounded active-task
 projection. Open, working, and revisable blocked tasks are model-facing.
@@ -224,6 +232,7 @@ ideas and diagnostics visible without presenting them as evidence produced by
 the revision currently being advanced.
 
 ## Compatibility note
+<!-- ai: id=task-compat | tasks="Check legacy task field and schema migration notes" | tags="task-compatibility" -->
 
 Older task examples included dependency arrays and a selected-task reviewer
 pipeline. Those fields and execution modes were retired with the legacy floop

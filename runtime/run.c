@@ -279,11 +279,11 @@ static int event_kind_gate_matches(const RtRun *r, const char *list) {
   return 0;
 }
 
-static const char *step_gate_skip_reason(RtRun *r, const RtStep *step) {
-  if (!step || !step->gate[0] || strcmp(step->gate, "always") == 0) return NULL;
-  if (strncmp(step->gate, "event_kind:", 11) == 0)
-    return event_kind_gate_matches(r, step->gate + 11) ? NULL : "event_kind_mismatch";
-  if (strcmp(step->gate, "work_consequence") == 0) {
+static const char *single_gate_skip_reason(RtRun *r, const char *gate) {
+  if (!gate || !gate[0] || strcmp(gate, "always") == 0) return NULL;
+  if (strncmp(gate, "event_kind:", 11) == 0)
+    return event_kind_gate_matches(r, gate + 11) ? NULL : "event_kind_mismatch";
+  if (strcmp(gate, "work_consequence") == 0) {
     char task_id[RT_SMALL];
     long long work_rev = 0;
     int selected = rt_task_select_work_consequence(
@@ -297,19 +297,45 @@ static const char *step_gate_skip_reason(RtRun *r, const RtStep *step) {
     if (selected == 5) return "work_consequence_consumed";
     return "work_consequence_lookup_failed";
   }
-  if (strcmp(step->gate, "terminal_work_outcome") == 0) {
+  if (strcmp(gate, "terminal_work_outcome") == 0) {
     int matched = r ? rt_work_state_outcome_matches(&r->ctx) : -1;
     if (matched == 1) return NULL;
     return matched == 0 ? "uncorrelated_work_outcome"
                         : "work_outcome_lookup_failed";
   }
-  if (strcmp(step->gate, "after_message_result") == 0)
+  if (strcmp(gate, "after_message_result") == 0)
     return (r && r->advance_delivered_message) ? NULL : "config_noop";
-  if (strcmp(step->gate, "memory_compaction_due") == 0)
+  if (strcmp(gate, "no_message_delivered") == 0)
+    return (r && !r->advance_delivered_message) ? NULL : "message_already_delivered";
+  if (strcmp(gate, "memory_compaction_due") == 0)
     return (r && r->ctx.memory_compaction_due) ? NULL : "memory_compaction_not_due";
-  if (strcmp(step->gate, "affair_extraction_maybe_needed") == 0)
+  if (strcmp(gate, "affair_extraction_maybe_needed") == 0)
     return affair_extraction_needed(r) ? NULL : "affair_extraction_not_needed";
   return "config_noop";
+}
+
+/* Evaluate one gate or an '&'-delimited conjunction of gates without
+ * allocating. All clauses must pass for the step to open. */
+static const char *step_gate_skip_reason(RtRun *r, const RtStep *step) {
+  const char *p;
+  if (!step || !step->gate[0]) return NULL;
+  if (!strchr(step->gate, '&'))
+    return single_gate_skip_reason(r, step->gate);
+  p = step->gate;
+  while (*p) {
+    char clause[RT_SMALL];
+    const char *amp = strchr(p, '&');
+    size_t len = amp ? (size_t)(amp - p) : strlen(p);
+    const char *reason;
+    if (len == 0 || len >= sizeof(clause)) return "config_noop";
+    memcpy(clause, p, len);
+    clause[len] = '\0';
+    reason = single_gate_skip_reason(r, clause);
+    if (reason) return reason;
+    if (!amp) break;
+    p = amp + 1;
+  }
+  return NULL;
 }
 
 static int step_gate_allows(RtRun *r, const RtStep *step) {

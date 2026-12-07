@@ -269,11 +269,37 @@ static void embedded_owner_unlock(int fd) {
   close(fd);
 }
 
+static void drain_embedded_progress(RtScheduler *scheduler,
+                                    const char *origin_event_id,
+                                    ChannelStreamDeltaFn on_delta, void *user,
+                                    char *run_id_out, size_t run_id_out_len) {
+  RtJobProgress progress;
+  if (!scheduler) return;
+  while (rt_jobrunner_progress_pop(&scheduler->runner, &progress) == 0) {
+    JsonRef root;
+    char kind[64] = "", delta[RT_LARGE] = "";
+    if (!on_delta || !origin_event_id ||
+        strcmp(progress.origin_event_id, origin_event_id) != 0)
+      continue;
+    if (json_ref_top_object(progress.record, &root) != 0 ||
+        json_ref_object_get_string(&root, "kind", kind, sizeof(kind)) != 0 ||
+        strcmp(kind, "assistant_text_delta") != 0 ||
+        json_ref_object_get_string(&root, "delta", delta, sizeof(delta)) != 0 ||
+        !delta[0])
+      continue;
+    if (run_id_out && run_id_out_len > 0 && !run_id_out[0] && progress.run_id[0])
+      snprintf(run_id_out, run_id_out_len, "%s", progress.run_id);
+    on_delta(delta, strlen(delta), progress.run_id, user);
+  }
+}
+
 /* Tri-state matching wait_for_delivery: 0=done, 2=failed, 1=timeout/setup. */
 static int embedded_owner_wait_for_delivery(const char *loop_name,
                                             long long cursor,
                                             const char *origin_event_id,
                                             const char *channel,
+                                            ChannelStreamDeltaFn on_delta,
+                                            void *user,
                                             char *response_out,
                                             size_t response_out_len,
                                             char *run_id_out,
@@ -297,6 +323,8 @@ static int embedded_owner_wait_for_delivery(const char *loop_name,
     uint64_t now = fc_now_ms();
     int is_failure = 0;
     rt_scheduler_tick(scheduler, now);
+    drain_embedded_progress(scheduler, origin_event_id, on_delta, user,
+                            run_id_out, run_id_out_len);
     rc = find_delivery_since(&cursor, origin_event_id, channel,
                              response_out, response_out_len,
                              run_id_out, run_id_out_len,
@@ -311,6 +339,8 @@ static int embedded_owner_wait_for_delivery(const char *loop_name,
       /* Authoritative status from the scheduler — `is_failure` from the
        * delivery line is only a hint; the run-state machine is the truth. */
       if (scheduler->last_retired_state == RT_RUN_FAILED || have_delivery) {
+        drain_embedded_progress(scheduler, origin_event_id, on_delta, user,
+                                run_id_out, run_id_out_len);
         rc = scheduler->last_retired_state == RT_RUN_FAILED ? 2 : 0;
         rt_scheduler_destroy(scheduler);
         fc_xfree(scheduler);
@@ -328,6 +358,8 @@ static int embedded_owner_wait_for_delivery(const char *loop_name,
        * to expose that run before accepting a legitimate empty reply. */
       if (!correlated_active &&
           strcmp(settled_without_delivery, scheduler->last_retired_run_id) == 0) {
+        drain_embedded_progress(scheduler, origin_event_id, on_delta, user,
+                                run_id_out, run_id_out_len);
         rt_scheduler_destroy(scheduler);
         fc_xfree(scheduler);
         return 0;
@@ -345,15 +377,19 @@ static int embedded_owner_wait_for_delivery(const char *loop_name,
 }
 
 /* Synchronously publish a user_message and wait for a terminal delivery.
+ * When on_delta is non-NULL and no live gateway owns the workspace, embedded
+ * runs stream incremental assistant_text_delta chunks to on_delta before the
+ * terminal delivery arrives.
  * Returns:
  *   0 -> run_done; response_out is the reply
  *   2 -> run_failed; response_out is the "Run failed: …" message
  *   1 -> setup error or no terminal delivery within timeout
  *   3 -> explicit client floop conflicts with the live gateway floop */
-int channel_synchronous(const char *channel, const char *loop_name,
-                        const char *user_text,
-                        char *response_out, size_t response_out_len,
-                        char *run_id_out, size_t run_id_out_len) {
+int channel_synchronous_stream(const char *channel, const char *loop_name,
+                               const char *user_text,
+                               ChannelStreamDeltaFn on_delta, void *user,
+                               char *response_out, size_t response_out_len,
+                               char *run_id_out, size_t run_id_out_len) {
   char id[BUS_ID_MAX];
   long long cursor;
   int owner_fd = -1;
@@ -390,6 +426,7 @@ int channel_synchronous(const char *channel, const char *loop_name,
        ? wait_for_delivery(cursor, id, channel, response_out, response_out_len,
                            run_id_out, run_id_out_len)
        : embedded_owner_wait_for_delivery(embedded_loop, cursor, id, channel,
+                                          on_delta, user,
                                           response_out, response_out_len,
                                           run_id_out, run_id_out_len);
   embedded_owner_unlock(owner_fd);
@@ -399,6 +436,16 @@ int channel_synchronous(const char *channel, const char *loop_name,
   }
   channel_log(channel, "out", response_out);
   return rc;
+}
+
+int channel_synchronous(const char *channel, const char *loop_name,
+                        const char *user_text,
+                        char *response_out, size_t response_out_len,
+                        char *run_id_out, size_t run_id_out_len) {
+  return channel_synchronous_stream(channel, loop_name, user_text,
+                                    NULL, NULL,
+                                    response_out, response_out_len,
+                                    run_id_out, run_id_out_len);
 }
 
 static int channel_synchronous_gateway_only(const char *channel,
@@ -533,15 +580,127 @@ static void print_agent_channel_result(const char *channel, int rc,
   fflush(stdout);
 }
 
+typedef struct {
+  int tty;
+  int started;
+  int overflow;
+  char streamed[RT_MESSAGE_TEXT_MAX + 1];
+  size_t streamed_len;
+} CliHumanStreamState;
+
+static void cli_human_stream_delta(const char *delta, size_t delta_len,
+                                   const char *run_id, void *user) {
+  CliHumanStreamState *st = (CliHumanStreamState *)user;
+  (void)run_id;
+  if (!st || !delta || delta_len == 0) return;
+  if (!st->started) {
+    printf("%s" COLOR_BLUE_BRIGHT "fclaw>" COLOR_RESET " ",
+           st->tty ? "\r\033[2K" : "");
+    st->started = 1;
+  }
+  fwrite(delta, 1, delta_len, stdout);
+  fflush(stdout);
+  if (!st->overflow) {
+    if (st->streamed_len + delta_len >= sizeof(st->streamed)) {
+      st->overflow = 1;
+    } else {
+      memcpy(st->streamed + st->streamed_len, delta, delta_len);
+      st->streamed_len += delta_len;
+      st->streamed[st->streamed_len] = '\0';
+    }
+  }
+}
+
+static void cli_human_stream_finish(const CliHumanStreamState *st,
+                                    const char *response,
+                                    const char *run_id) {
+  const char *final_text = response ? response : "";
+  if (!st || !st->started) {
+    if (st && st->tty)
+      print_cli_delivery(final_text, run_id);
+    else
+      printf(COLOR_BLUE_BRIGHT "fclaw>" COLOR_RESET " %s\n", final_text);
+    return;
+  }
+  if (!st->overflow && strcmp(st->streamed, final_text) == 0) {
+    putchar('\n');
+  } else if (!st->overflow &&
+             strncmp(final_text, st->streamed, st->streamed_len) == 0) {
+    printf("%s\n", final_text + st->streamed_len);
+  } else {
+    putchar('\n');
+    if (st->tty) {
+      print_cli_delivery(final_text, run_id);
+      return;
+    }
+    printf(COLOR_BLUE_BRIGHT "fclaw>" COLOR_RESET " %s\n", final_text);
+    fflush(stdout);
+    return;
+  }
+  if (st->tty) {
+    if (run_id && run_id[0])
+      printf(COLOR_BRIGHT_BLACK "  [%s]" COLOR_RESET "\n", run_id);
+    print_cli_prompt();
+  }
+  fflush(stdout);
+}
+
+static int channel_run_cli_embedded_live(const char *loop_name,
+                                         const char *active_loop) {
+  char line[CHANNEL_LINE_MAX];
+  char response[RT_MESSAGE_TEXT_MAX + 1];
+  char run_id[RT_SMALL];
+  printf(COLOR_CYAN "fclaw" COLOR_RESET
+         " interactive (loop=%s, embedded). type to chat, ^D to quit.\n",
+         active_loop);
+  print_cli_prompt();
+  while (fgets(line, sizeof(line), stdin)) {
+    CliHumanStreamState stream_st;
+    int sync_rc;
+    fs_trim_newline(line);
+    if (line[0] == '\0') {
+      print_cli_prompt();
+      continue;
+    }
+    memset(&stream_st, 0, sizeof(stream_st));
+    stream_st.tty = 1;
+    sync_rc = channel_synchronous_stream("cli", loop_name, line,
+                                         cli_human_stream_delta, &stream_st,
+                                         response, sizeof(response),
+                                         run_id, sizeof(run_id));
+    if (sync_rc == CHANNEL_FLOOP_CONFLICT) return 1;
+    if (sync_rc == 1) {
+      if (stream_st.started) putchar('\n');
+      fprintf(stderr, "cli: failed to complete embedded run\n");
+      print_cli_prompt();
+      continue;
+    }
+    cli_human_stream_finish(&stream_st, response, run_id);
+  }
+  printf("\nbye\n");
+  return 0;
+}
+
 int channel_run_cli_interactive(const char *loop_name, int human) {
   char line[CHANNEL_LINE_MAX];
   char response[RT_MESSAGE_TEXT_MAX + 1];
   char run_id[RT_SMALL];
   char live_loop[RT_SMALL] = "";
   int interactive = isatty(fileno(stdin));
-  if (channel_require_live_gateway("cli", "cli", loop_name,
-                                   live_loop, sizeof(live_loop)) != 0) return 1;
-  if (interactive && human) return channel_run_cli_live(live_loop);
+  int preflight = channel_live_floop("cli", "cli", loop_name,
+                                     live_loop, sizeof(live_loop));
+  int live_gateway;
+  const char *active_loop;
+  if (preflight == CHANNEL_FLOOP_CONFLICT || preflight < 0) return 1;
+  live_gateway = (preflight == 0);
+  active_loop = live_gateway
+                    ? live_loop
+                    : ((loop_name && loop_name[0]) ? loop_name : rt_default_loop());
+  if (interactive && human) {
+    return live_gateway
+               ? channel_run_cli_live(live_loop)
+               : channel_run_cli_embedded_live(loop_name, active_loop);
+  }
   /* Stdout defaults to block-buffered when not a TTY (POSIX). The
    * chat-smoke harness drives fclaw through a FIFO that stays open
    * across turns, so a block-buffered stdout would hold each reply
@@ -549,23 +708,38 @@ int channel_run_cli_interactive(const char *loop_name, int human) {
    * turn — what every well-behaved CLI does. */
   setvbuf(stdout, NULL, _IOLBF, 0);
   while (1) {
+    CliHumanStreamState stream_st;
+    int sync_rc;
     if (!fgets(line, sizeof(line), stdin)) break;
     fs_trim_newline(line);
     if (line[0] == '\0') continue;
+    memset(&stream_st, 0, sizeof(stream_st));
     /* rc == 1 is the only "no response" case; rc == 2 (run_failed) still
      * carries a "Run failed: …" message that the user should see. */
-    int sync_rc = channel_synchronous_gateway_only("cli", line, response,
-                                                   sizeof(response), run_id,
-                                                   sizeof(run_id));
+    sync_rc = live_gateway
+                  ? channel_synchronous_gateway_only("cli", line, response,
+                                                     sizeof(response), run_id,
+                                                     sizeof(run_id))
+                  : channel_synchronous_stream("cli", loop_name, line,
+                                               human ? cli_human_stream_delta : NULL,
+                                               human ? &stream_st : NULL,
+                                               response, sizeof(response),
+                                               run_id, sizeof(run_id));
+    if (sync_rc == CHANNEL_FLOOP_CONFLICT) return 1;
     if (sync_rc == 1) {
-      fprintf(stderr, "cli: failed to receive gateway delivery\n");
+      if (human && stream_st.started) putchar('\n');
+      fprintf(stderr, live_gateway
+                          ? "cli: failed to receive gateway delivery\n"
+                          : "cli: failed to complete embedded run\n");
       if (!human)
         fc_cli_print_json_error("channel.cli", "delivery_failed",
-                                "failed to receive gateway delivery");
+                                live_gateway
+                                    ? "failed to receive gateway delivery"
+                                    : "failed to complete embedded run");
       continue;
     }
     if (human)
-      printf(COLOR_BLUE_BRIGHT "fclaw>" COLOR_RESET " %s\n", response);
+      cli_human_stream_finish(&stream_st, response, run_id);
     else
       print_agent_channel_result("cli", sync_rc, response, run_id);
   }

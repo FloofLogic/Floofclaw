@@ -1,4 +1,5 @@
 # Testing investment
+<!-- ai-doc: category=performance | tasks="Review historical fuzz, SIGKILL chaos, thrash, disk-full, and regression campaign evidence" | tags="testing-investment, fuzz-evidence, chaos-evidence, thrash-evidence" -->
 
 FloofClaw is not a one-shot script. It is an engine that has been
 continuously worked, tested, and hardened since its first commit.
@@ -57,7 +58,7 @@ remain retrievable from git history):
   narrated the failure and recovered without losing a delivery.
 - **The suite itself:** at the pinned hardening-close commit, 20 unit + 80
   integration tests + one isolated, mock-provider-backed smoke. The current
-  0.32.0 release has 49 unit + 203 integration + the same representative
+  0.32.0 release has 49 unit + 206 integration + the same representative
   smoke, now hermetic through a committed local lookup fixture and a
   network-command guard.
   The project does not claim that every historical commit was green; the

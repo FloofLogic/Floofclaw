@@ -10,6 +10,7 @@ typedef struct {
   char agent_dir[PATH_MAX];
   char script_path[PATH_MAX];
   char in_path[PATH_MAX];
+  char llm_request_path[PATH_MAX];
   char out_path[PATH_MAX];
   char err_path[PATH_MAX];
   /* Explicit ingress manifest selected for this invocation. Empty for every
@@ -72,8 +73,14 @@ int rt_agent_append_output(RtContext *ctx, const RtStep *step,
                            long long bound_work_rev,
                            const char *output_json,
                            char *normalized_out, size_t normalized_len);
+/* For an `llm` executor with a non-NULL `actions`, every normalized
+ * action_request is checked against the loaded registry and its
+ * args_schema before anything is committed, so the ordinary bounded
+ * output repair can correct an unknown action or invalid arguments. The
+ * action runner's execution-time validation remains the authority. */
 int rt_agent_append_output_file(RtContext *ctx, const RtStep *step,
                                 const char *executor, const RtAgentMeta *agent_meta,
+                                const RtActionRegistry *actions,
                                 const char *bound_task_id,
                                 long long bound_work_rev,
                                 const char *path,

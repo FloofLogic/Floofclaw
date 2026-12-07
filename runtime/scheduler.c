@@ -84,6 +84,7 @@ void rt_scheduler_free_run(RtScheduler *s, RtRun *r) {
     for (size_t i = 0; i < s->pool[idx].pending_action_count; ++i)
       fc_xfree(s->pool[idx].pending_actions[i].args_json);
     rt_context_clear_media_ref(&s->pool[idx].ctx);
+    rt_context_clear_memory_compaction(&s->pool[idx].ctx);
     memset(&s->pool[idx], 0, sizeof(RtRun));
     s->used[idx] = 0;
   }

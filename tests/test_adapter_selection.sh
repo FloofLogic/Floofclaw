@@ -22,9 +22,13 @@ make -j4 >/dev/null 2>&1 || fail "default build failed"
 make -j4 FCLAW_ADAPTERS="telegram" >/dev/null 2>&1 || fail "telegram build failed"
 [ "$(ids)" = "telegram ws " ] || fail "telegram build wrong: $(ids)"
 
-# all takes every directory.
+# all takes every directory, and a built-in selection still runs ordinary turns.
 make -j4 FCLAW_ADAPTERS=all >/dev/null 2>&1 || fail "all build failed"
 [ "$(ids)" = "discord irc telegram ws " ] || fail "all build wrong: $(ids)"
+mkdir -p workspace/logs
+printf '%s\n' '{"bot_name":"F","default_floop":"hello","gateway":{"host":"127.0.0.1","port":41993},"channels":{"telegram":{"enabled":false}}}' \
+  > config/floofclaw_config.json
+./bin/fclaw run -a --text "hello" >/dev/null 2>&1 || fail "a built-in selection broke ordinary runs"
 
 # Narrowing again must relink. This is the case timestamps miss: the
 # registry is usually rewritten in the same second as the previous link.
@@ -42,7 +46,6 @@ grep -q "available:" /tmp/fclaw_sel_err.$$ ||
 rm -f /tmp/fclaw_sel_err.$$
 
 # Enabling a channel this binary lacks refuses startup and names the fix.
-mkdir -p workspace/logs
 printf '%s\n' '{"bot_name":"F","default_floop":"hello","gateway":{"host":"127.0.0.1","port":41993},"channels":{"telegram":{"enabled":true,"allow_dms":true}}}' \
   > config/floofclaw_config.json
 if ./bin/fclaw gateway run -a --floop hello >/tmp/fclaw_sel_gw.$$ 2>&1; then
@@ -53,11 +56,5 @@ grep -q "built without the telegram adapter" /tmp/fclaw_sel_gw.$$ ||
 grep -q "FCLAW_ADAPTERS" /tmp/fclaw_sel_gw.$$ ||
   fail "startup refusal does not name the rebuild"
 rm -f /tmp/fclaw_sel_gw.$$
-
-# A channel that IS built in still starts normally.
-make -j4 FCLAW_ADAPTERS=all >/dev/null 2>&1 || fail "rebuild with all failed"
-printf '%s\n' '{"bot_name":"F","default_floop":"hello","gateway":{"host":"127.0.0.1","port":41993},"channels":{"telegram":{"enabled":false}}}' \
-  > config/floofclaw_config.json
-./bin/fclaw run -a --text "hello" >/dev/null 2>&1 || fail "a built-in selection broke ordinary runs"
 
 printf 'adapter selection: PASS\n'

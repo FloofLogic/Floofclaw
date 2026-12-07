@@ -62,6 +62,12 @@ void rt_context_clear_media_ref(RtContext *ctx) {
   ctx->media_ref_json = NULL;
 }
 
+void rt_context_clear_memory_compaction(RtContext *ctx) {
+  if (!ctx) return;
+  fc_xfree(ctx->memory_compaction_json);
+  ctx->memory_compaction_json = NULL;
+}
+
 static int media_ref_matches(const char *compact, const JsonRef *value) {
   size_t len;
   size_t span;
@@ -116,11 +122,23 @@ void rt_apply_event_to_context(RtContext *ctx, const char *type, const char *pay
      * trusted runtime slot consumed by native memory handling. */
     snprintf(ctx->memory_json, sizeof(ctx->memory_json), "%s", payload_json);
   } else if (strcmp(type, "memory_compaction_requested") == 0) {
-    ctx->memory_compaction_due = 1;
-    snprintf(ctx->memory_compaction_json, sizeof(ctx->memory_compaction_json), "%s", payload_json);
+    size_t len = strlen(payload_json);
+    char *copy;
+    if (len >= RT_MEMORY_COMPACTION_PAYLOAD_MAX)
+      len = RT_MEMORY_COMPACTION_PAYLOAD_MAX - 1U;
+    rt_context_clear_memory_compaction(ctx);
+    copy = (char *)fc_xmalloc(len + 1U);
+    if (copy) {
+      memcpy(copy, payload_json, len);
+      copy[len] = '\0';
+      ctx->memory_compaction_json = copy;
+      ctx->memory_compaction_due = 1;
+    } else {
+      ctx->memory_compaction_due = 0;
+    }
   } else if (strcmp(type, "memory_compacted") == 0) {
     ctx->memory_compaction_due = 0;
-    ctx->memory_compaction_json[0] = '\0';
+    rt_context_clear_memory_compaction(ctx);
   }
 }
 

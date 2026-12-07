@@ -1,0 +1,7 @@
+{
+  "id": "preflight",
+  "executor": "script",
+  "actions": ["message", "working_memory_append"],
+  "autocomplete_message_task_on_send": true,
+  "listen": ["event", "tasks"]
+}

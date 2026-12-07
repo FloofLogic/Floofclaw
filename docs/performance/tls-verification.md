@@ -1,4 +1,5 @@
 # TLS verification
+<!-- ai-doc: category=performance | tasks="Check OpenSSL peer certificate verification, hostname matching, and default trust root behavior" | tags="tls-verification, openssl-verify, peer-certificates" -->
 
 FloofClaw verifies TLS peers by default. TLS clients load the operating
 system/OpenSSL default trust roots, require a valid certificate chain, and

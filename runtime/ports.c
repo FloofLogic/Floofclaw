@@ -55,12 +55,18 @@ typedef struct {
   char operation_id[RT_SMALL];
   char completion_token[RT_OPERATION_TOKEN_HEX + 1];
   char claim_cause[RT_SMALL];
+  /* Policy decision claims (type policy_decision_claim). */
+  char policy_decision_id[RT_SMALL];
+  char policy_token[RT_OPERATION_TOKEN_HEX + 1];
+  char policy_decision[RT_SMALL];
+  char policy_reason[RT_MED];
   int  has_ref;
   int  has_media;
   int  is_affair_review;
   int  is_action_exec;
   int  is_correlated;
   int  is_completion;
+  int  is_policy_decision;
   /* Product-owned typed ingress: an admissible non-reserved kind whose
    * payload the kernel carries verbatim and never reads. */
   int  is_custom;
@@ -182,6 +188,11 @@ static int parse_inbound_envelope(const char *path, ParsedEnvelope *out,
      * accepts it as the trigger for exactly one result run whose first
      * behavioral event is the runtime-stamped operation_result. */
     out->is_completion = 1;
+  } else if (strcmp(out->type, "policy_decision_claim") == 0) {
+    /* Untrusted external policy decision claim for a deferred action.
+     * Admission verifies decision_id + policy_token against policy_pending.json
+     * before allocating a run whose first event is policy_resolved. */
+    out->is_policy_decision = 1;
   } else if (!bus_type_token_valid(out->type)) {
     /* The kernel needs no list of product event names, but it does need a
      * bounded token it can byte-compare in a floop gate. */
@@ -220,6 +231,36 @@ static int parse_inbound_envelope(const char *path, ParsedEnvelope *out,
       out->user_text[0] = '\0';
     (void)json_ref_object_get_string(&payload, "origin_event_id",
                                      out->origin_event_id, sizeof(out->origin_event_id));
+  } else if (out->is_policy_decision) {
+    size_t cursor = 0;
+    char key[RT_SMALL];
+    JsonRef value;
+    while (json_ref_object_iter(&payload, &cursor, key, sizeof(key), &value) == 1) {
+      if (strcmp(key, "decision_id") != 0 &&
+          strcmp(key, "policy_token") != 0 &&
+          strcmp(key, "decision") != 0 &&
+          strcmp(key, "reason") != 0)
+        PARSE_FAIL("claim_carries_runtime_owned_field");
+    }
+    if (json_ref_object_get_string(&payload, "decision_id",
+                                   out->policy_decision_id,
+                                   sizeof(out->policy_decision_id)) != 0 ||
+        !out->policy_decision_id[0])
+      PARSE_FAIL("missing_required_field: payload.decision_id");
+    if (json_ref_object_get_string(&payload, "policy_token",
+                                   out->policy_token,
+                                   sizeof(out->policy_token)) != 0 ||
+        !out->policy_token[0])
+      PARSE_FAIL("missing_required_field: payload.policy_token");
+    if (json_ref_object_get_string(&payload, "decision",
+                                   out->policy_decision,
+                                   sizeof(out->policy_decision)) != 0 ||
+        (strcmp(out->policy_decision, "allow") != 0 &&
+         strcmp(out->policy_decision, "deny") != 0))
+      PARSE_FAIL("invalid_field: payload.decision");
+    (void)json_ref_object_get_string(&payload, "reason",
+                                     out->policy_reason,
+                                     sizeof(out->policy_reason));
   } else if (out->is_completion) {
     JsonRef claim_result, status_ref;
     char claim_status[RT_SMALL] = "";
@@ -483,6 +524,69 @@ done:
   return rc;
 }
 
+static int populate_policy_decision_context(RtRun *r, const ParsedEnvelope *env,
+                                            char *event_type_out,
+                                            size_t event_type_len,
+                                            char *payload, size_t payload_len) {
+  RtPolicySnapshot *snap = NULL;
+  char eid[RT_MED], edec[RT_MED], ereason[RT_LARGE], eact[RT_MED];
+  char erid[RT_MED], erun[RT_MED], etask[RT_MED], ectx[RT_LARGE];
+  char ech[RT_MED], ead[RT_MED], eorig[RT_MED];
+  const char *ref;
+  int n, rc = -1;
+  if (!r || !env || !event_type_out || !payload) return -1;
+  snap = (RtPolicySnapshot *)fc_xcalloc(1, sizeof(*snap));
+  if (!snap || rt_policy_snapshot(env->policy_decision_id, snap) != 0)
+    goto done;
+  snprintf(r->ctx.origin_event_id, sizeof(r->ctx.origin_event_id), "%s",
+           snap->origin_event_id[0] ? snap->origin_event_id : env->envelope_id);
+  snprintf(r->ctx.origin_channel, sizeof(r->ctx.origin_channel), "%s",
+           snap->channel[0] ? snap->channel : "bus");
+  snprintf(r->ctx.origin_adapter_id, sizeof(r->ctx.origin_adapter_id), "%s",
+           snap->adapter_id);
+  if (snap->ref_json[0])
+    snprintf(r->ctx.origin_ref_json, sizeof(r->ctx.origin_ref_json), "%s",
+             snap->ref_json);
+  snprintf(r->context_id, sizeof(r->context_id), "%s",
+           snap->context_id[0] ? snap->context_id : "chat:cli");
+  snprintf(r->ctx.context_id, sizeof(r->ctx.context_id), "%s", r->context_id);
+  ref = snap->ref_json[0] && strlen(snap->ref_json) <= 512 ? snap->ref_json : "null";
+  if (json_escape(snap->decision_id, eid, sizeof(eid)) != 0 ||
+      json_escape(env->policy_decision, edec, sizeof(edec)) != 0 ||
+      json_escape(env->policy_reason[0] ? env->policy_reason : snap->reason,
+                  ereason, sizeof(ereason)) != 0 ||
+      json_escape(snap->action, eact, sizeof(eact)) != 0 ||
+      json_escape(snap->request_id, erid, sizeof(erid)) != 0 ||
+      json_escape(snap->run_id, erun, sizeof(erun)) != 0 ||
+      json_escape(snap->task_id, etask, sizeof(etask)) != 0 ||
+      json_escape(r->ctx.context_id, ectx, sizeof(ectx)) != 0 ||
+      json_escape(r->ctx.origin_channel, ech, sizeof(ech)) != 0 ||
+      json_escape(r->ctx.origin_adapter_id, ead, sizeof(ead)) != 0 ||
+      json_escape(r->ctx.origin_event_id, eorig, sizeof(eorig)) != 0)
+    goto done;
+  n = snprintf(
+      payload, payload_len,
+      "{\"decision_id\":\"%s\",\"decision\":\"%s\",\"reason\":\"%s\","
+      "\"action\":\"%s\",\"origin_request_id\":\"%s\",\"origin_run_id\":\"%s\","
+      "\"task_id\":\"%s\",\"context_id\":\"%s\",\"channel\":\"%s\","
+      "\"adapter_id\":\"%s\",\"origin_event_id\":\"%s\",\"ref\":%s}",
+      eid, edec, ereason, eact, erid, erun, etask, ectx, ech, ead, eorig, ref);
+  if (n < 0 || (size_t)n >= payload_len) goto done;
+  snprintf(r->ctx.event_kind, sizeof(r->ctx.event_kind), "policy_resolved");
+  snprintf(r->ctx.event_payload_json, sizeof(r->ctx.event_payload_json),
+           "%s", payload);
+  snprintf(r->created_from_event_id, sizeof(r->created_from_event_id), "%s",
+           env->envelope_id);
+  snprintf(r->created_from_type, sizeof(r->created_from_type),
+           "policy_resolved");
+  r->action_cli_only = 0;
+  snprintf(event_type_out, event_type_len, "policy_resolved");
+  rc = 0;
+done:
+  fc_xfree(snap);
+  return rc;
+}
+
 static int populate_inbound_context(RtRun *r, const ParsedEnvelope *env,
                                     char *event_type_out, size_t event_type_len,
                                     char *payload, size_t payload_len) {
@@ -497,6 +601,9 @@ static int populate_inbound_context(RtRun *r, const ParsedEnvelope *env,
   if (env->is_completion)
     return populate_completion_context(r, env, event_type_out,
                                        event_type_len, payload, payload_len);
+  if (env->is_policy_decision)
+    return populate_policy_decision_context(r, env, event_type_out,
+                                            event_type_len, payload, payload_len);
   snprintf(r->ctx.origin_event_id,  sizeof(r->ctx.origin_event_id),  "%s", origin_event_id);
   snprintf(r->ctx.origin_channel,   sizeof(r->ctx.origin_channel),   "%s", env->channel);
   snprintf(r->ctx.origin_adapter_id,sizeof(r->ctx.origin_adapter_id),"%s", env->adapter_id);
@@ -628,9 +735,60 @@ static int commit_inbound_event(RtRun *r, const ParsedEnvelope *env) {
    * source (deterministic across recovery); every other kind keeps the
    * envelope channel. */
   if (rt_append_event(&r->ctx, event_type,
-                      env->is_completion ? r->ctx.origin_channel
-                                         : env->channel,
+                      (env->is_completion || env->is_policy_decision)
+                          ? r->ctx.origin_channel
+                          : env->channel,
                       payload) != 0) return -1;
+  if (env->is_policy_decision && strcmp(env->policy_decision, "allow") == 0) {
+    /* Inject the exact frozen validated action_request with policy_state = ALLOWED
+     * so it executes immediately without another LLM round-trip or re-gating. */
+    RtPolicySnapshot *snap = (RtPolicySnapshot *)fc_xcalloc(1, sizeof(*snap));
+    char *output = (char *)fc_xmalloc(RT_XL);
+    char *committed = (char *)fc_xmalloc(RT_XL);
+    int ok = 0;
+    if (snap && output && committed &&
+        rt_policy_snapshot(env->policy_decision_id, snap) == 0) {
+      char eaction[RT_MED], etask[RT_MED] = "";
+      const char *src = snap->source_agent[0] ? snap->source_agent : "policy_resume";
+      /* A deferred action may be resolved after its originating input task has
+       * already completed or aged out of tasks.json (for example when the agent
+       * told the user it is awaiting policy approval). Keep the task binding
+       * only while that task is still ready; otherwise dispatch the frozen
+       * action unbound while preserving origin task_id in policy_resolved. */
+      int keep_task = snap->task_id[0] &&
+          rt_task_reference_is_ready_for_context(r->ctx.context_id, snap->task_id);
+      if (json_escape(snap->action, eaction, sizeof(eaction)) == 0 &&
+          (!keep_task || json_escape(snap->task_id, etask, sizeof(etask)) == 0) &&
+          snprintf(output, RT_XL,
+                   "{\"events\":[{\"type\":\"action_request\","
+                   "\"payload\":{\"action\":\"%s\",\"args\":%s%s%s%s}}]}",
+                   eaction,
+                   snap->args_json[0] ? snap->args_json : "{}",
+                   keep_task ? ",\"task_id\":\"" : "",
+                   keep_task ? etask : "",
+                   keep_task ? "\"" : "") < RT_XL &&
+          rt_append_events_from_output(&r->ctx, src, snap->work_rev, output,
+                                       committed, RT_XL) == 0) {
+        size_t before = r->pending_action_count;
+        rt_run_apply_output_events(r, src, committed);
+        if (r->pending_action_count > before) {
+          RtPendingAction *pa = &r->pending_actions[r->pending_action_count - 1U];
+          pa->policy_state = RT_POLICY_ALLOWED;
+          if (keep_task) {
+            if (snap->work_rev > 0) pa->work_rev = snap->work_rev;
+            if (snap->trigger_event_id[0])
+              snprintf(pa->trigger_event_id, sizeof(pa->trigger_event_id), "%s",
+                       snap->trigger_event_id);
+          }
+        }
+        ok = 1;
+      }
+    }
+    fc_xfree(committed);
+    fc_xfree(output);
+    fc_xfree(snap);
+    if (!ok) return -1;
+  }
   if (env->is_completion) {
     char status[RT_SMALL] = "", excerpt[RT_MED] = "";
     (void)rt_json_get_string(payload, "status", status, sizeof(status));
@@ -669,7 +827,7 @@ static int commit_inbound_event(RtRun *r, const ParsedEnvelope *env) {
    * event: publishing a fact must not mutate a reducer-owned projection
    * on its own. */
   if (!env->is_correlated && !env->is_action_exec && !env->is_completion &&
-      !env->is_custom &&
+      !env->is_policy_decision && !env->is_custom &&
       rt_task_create_input_for_user_message(&r->ctx, env->user_text) != 0) return -1;
   r->phase_index =
       env->is_action_exec && r->profile
@@ -843,6 +1001,16 @@ static const char *completion_claim_disposition(const ParsedEnvelope *env) {
              ? NULL : "completion_token_mismatch";
 }
 
+static const char *policy_claim_disposition(const ParsedEnvelope *env) {
+  char status[RT_SMALL] = "";
+  int lookup = rt_policy_status(env->policy_decision_id, status, sizeof(status));
+  if (lookup < 0) return "policy_store_unreadable";
+  if (lookup == 1) return "unknown_policy_decision";
+  if (strcmp(status, "pending") != 0) return "policy_decision_already_resolved";
+  return rt_policy_token_matches(env->policy_decision_id, env->policy_token)
+             ? NULL : "policy_token_mismatch";
+}
+
 static int create_run_from_envelope(RtScheduler *s, RtRun *r, const char *envelope_path) {
   ParsedEnvelope env;
   char err[RT_LARGE] = "";
@@ -868,6 +1036,13 @@ static int create_run_from_envelope(RtScheduler *s, RtRun *r, const char *envelo
      * allocation. Duplicate, stale, mismatched, and forged claims are
      * rejected here, inspectably, without becoming behavioral truth. */
     const char *reason = completion_claim_disposition(&env);
+    if (reason) {
+      log_rejected_envelope(envelope_path, reason);
+      return -1;
+    }
+  }
+  if (env.is_policy_decision) {
+    const char *reason = policy_claim_disposition(&env);
     if (reason) {
       log_rejected_envelope(envelope_path, reason);
       return -1;
@@ -944,7 +1119,7 @@ static int create_run_from_envelope(RtScheduler *s, RtRun *r, const char *envelo
       return -1;
     }
     r->phase_index = 0;
-    deferred_claim = validated_outbox || env.is_completion;
+    deferred_claim = validated_outbox || env.is_completion || env.is_policy_decision;
     r->state = deferred_claim ? RT_RUN_WAITING_EVENT : RT_RUN_READY;
     /* The control claim precedes the behavioral append. If SIGKILL tears
      * the first event, startup can still map this run back to its durable

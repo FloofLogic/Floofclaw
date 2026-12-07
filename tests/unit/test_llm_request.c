@@ -1,3 +1,4 @@
+#include "../../runtime/llm/kind.h"
 #include "../../runtime/llm/request.h"
 #include "../test_support.h"
 
@@ -156,7 +157,7 @@ int llm_text_request_shapes_are_exact_and_unallocated(void) {
     }
   };
   LlmProfile profile;
-  LlmRequest request = {"hi\n\"ride\"", NULL, 0U};
+  LlmRequest request = {.text = "hi\n\"ride\""};
   char scratch[LLM_PROMPT_MAX + 1024];
   char legacy[2048];
   LlmRequestBody body;
@@ -197,7 +198,7 @@ int llm_media_request_shapes_map_without_omission(void) {
   const unsigned char bytes[] = {0x01U, 0x02U, 0x03U};
   LlmProfile profile;
   LlmMedia media;
-  LlmRequest request;
+  LlmRequest request = {0};
   LlmRequestBody body;
   char scratch[LLM_PROMPT_MAX + 1024];
   char path[256];
@@ -297,7 +298,7 @@ int openai_responses_maps_effort_to_reasoning(void) {
   const unsigned char bytes[] = {0x01U, 0x02U, 0x03U};
   LlmProfile profile;
   LlmMedia media;
-  LlmRequest request = {"hi", NULL, 0U};
+  LlmRequest request = {.text = "hi"};
   LlmRequestBody body;
   char scratch[LLM_PROMPT_MAX + 1024];
   char path[256];
@@ -381,7 +382,7 @@ int openai_responses_maps_effort_to_reasoning(void) {
 
 int anthropic_request_maps_profile_controls(void) {
   LlmProfile profile;
-  LlmRequest request = {"hi", NULL, 0U};
+  LlmRequest request = {.text = "hi"};
   LlmRequestBody body;
   char scratch[LLM_PROMPT_MAX + 1024];
   char err[256];
@@ -417,7 +418,7 @@ int anthropic_request_maps_profile_controls(void) {
 
 int openai_compat_request_maps_profile_controls(void) {
   LlmProfile profile;
-  LlmRequest request = {"hi", NULL, 0U};
+  LlmRequest request = {.text = "hi"};
   LlmRequestBody body;
   char scratch[LLM_PROMPT_MAX + 1024];
   char err[256];
@@ -466,7 +467,7 @@ int llm_media_request_rejects_unsupported_or_unverified_inputs(void) {
   const unsigned char bytes[] = {0x7fU};
   LlmProfile profile;
   LlmMedia media;
-  LlmRequest request;
+  LlmRequest request = {0};
   LlmRequestBody body;
   char scratch[LLM_PROMPT_MAX + 1024];
   char path[256];
@@ -536,5 +537,272 @@ int llm_media_request_rejects_unsupported_or_unverified_inputs(void) {
     unlink(large_path);
   }
   unlink(path);
+  return rc;
+}
+
+int llm_streaming_request_shapes_and_kind_table(void) {
+  static const char *const kinds[] = {
+    "mock", "http", "openai_chat", "openai_compat",
+    "openai_responses", "gemini_key"
+  };
+  LlmProfile profile;
+  LlmProvider provider;
+  LlmRequest request = {.text = "hello"};
+  LlmRequestBody body;
+  char scratch[1024];
+  char url[256];
+  char err[256];
+  int rc = 0;
+
+  for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+    const LlmKindSpec *spec = llm_kind_find(kinds[i]);
+    rc |= expect(spec != NULL && strcmp(spec->name, kinds[i]) == 0,
+                 "LlmKind lookup resolves every supported kind");
+    if (spec && spec->is_http) {
+      rc |= expect(spec->supports_streaming && spec->build_url &&
+                       spec->extract_text && spec->extract_stop_reason &&
+                       spec->extract_usage && spec->extract_sse_event,
+                   "every HTTP LlmKind owns complete transport and SSE hooks");
+    }
+  }
+  rc |= expect(llm_kind_find("unknown_kind") == NULL,
+               "unknown provider kind returns NULL");
+
+  memset(&profile, 0, sizeof(profile));
+  snprintf(profile.model, sizeof(profile.model), "test-model");
+  profile.max_output_tokens = 256;
+
+  rc |= expect(llm_request_body_build_ex(&profile, "http", &request, 1,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "Anthropic streaming body builds");
+  rc |= expect_substr(body.data, "\"stream\":true",
+                      "Anthropic streaming sets stream:true");
+
+  rc |= expect(llm_request_body_build_ex(&profile, "openai_chat", &request, 1,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "OpenAI Chat streaming body builds");
+  rc |= expect_substr(body.data,
+                      "\"stream\":true,\"stream_options\":{\"include_usage\":true}",
+                      "OpenAI Chat streaming requests usage chunk");
+
+  rc |= expect(llm_request_body_build_ex(&profile, "openai_compat", &request, 1,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "OpenAI Compat streaming body builds");
+  rc |= expect_substr(body.data,
+                      "\"stream\":true,\"stream_options\":{\"include_usage\":true}",
+                      "OpenAI Compat streaming requests usage chunk");
+
+  rc |= expect(llm_request_body_build_ex(&profile, "openai_responses", &request, 1,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "OpenAI Responses streaming body builds");
+  rc |= expect_substr(body.data, "\"stream\":true}",
+                      "OpenAI Responses streaming sets stream:true");
+
+  memset(&provider, 0, sizeof(provider));
+  snprintf(provider.kind, sizeof(provider.kind), "gemini_key");
+  snprintf(provider.url, sizeof(provider.url), "https://example.invalid/v1beta");
+  rc |= expect(llm_kind_find("gemini_key")->build_url(&profile, &provider, 1,
+                                                      url, sizeof(url)) == 0 &&
+                   strcmp(url, "https://example.invalid/v1beta/models/test-model:streamGenerateContent?alt=sse") == 0,
+               "Gemini streaming URL selects streamGenerateContent?alt=sse");
+  return rc;
+}
+
+int llm_unified_prompt_budget_catches_json_escape_expansion(void) {
+  char *quotes = (char *)malloc(40001U);
+  LlmProfile profile;
+  LlmRequest request = {0};
+  LlmRequestBody body;
+  char small_scratch[64];
+  char err[256] = "";
+  size_t escaped = 0, cap = 0;
+  int rc = 0;
+
+  rc |= expect(quotes != NULL, "allocate quote-heavy prompt");
+  if (!quotes) return rc;
+  memset(quotes, '"', 40000U);
+  quotes[40000U] = '\0';
+
+  /* Raw size is 40,000 (< RT_XL - 1), but JSON escaping doubles it to 80,000. */
+  rc |= expect(llm_json_escaped_len(quotes) == 80000U,
+               "json escaped length measures exact quote expansion");
+  rc |= expect(llm_prompt_check_budget(quotes, &escaped, &cap) != 0,
+               "unified prompt budget rejects JSON-escaped expansion");
+  rc |= expect(escaped == 80000U && cap == LLM_TEXT_ESCAPED_PROMPT_MAX,
+               "prompt budget reports exact measured escaped size and cap");
+
+  quotes[30000U] = '\0';
+  rc |= expect(llm_prompt_check_budget(quotes, &escaped, &cap) == 0 &&
+                   escaped == 60000U,
+               "prompt within escaped boundary passes");
+  free(quotes);
+
+  memset(&profile, 0, sizeof(profile));
+  snprintf(profile.model, sizeof(profile.model), "test-model");
+  request.text = "this prompt is too long for the tiny scratch";
+  request.media = NULL;
+  request.media_count = 0U;
+  rc |= expect(llm_request_body_build(&profile, "http", &request,
+                                      small_scratch, sizeof(small_scratch),
+                                      &body, err, sizeof(err)) != 0,
+               "oversized request body fails loudly");
+  rc |= expect_substr(err, "exceeding the 63-byte boundary",
+                      "request body error names measured size and exact cap");
+  return rc;
+}
+
+int llm_structured_native_tools_serialize_all_four_providers(void) {
+  static const char tools_json[] =
+      "[{\"name\":\"read_file\",\"description\":\"Read a file.\","
+      "\"args\":{\"type\":\"object\",\"required\":[\"op\",\"path\"],"
+      "\"additionalProperties\":false,\"properties\":{"
+      "\"op\":{\"type\":\"string\",\"enum\":[\"start\"]},"
+      "\"path\":{\"type\":\"string\"}}}},"
+      "{\"name\":\"task.update\",\"description\":\"Update task state.\","
+      "\"args\":{\"type\":\"object\",\"required\":[\"task_id\",\"state\"],"
+      "\"additionalProperties\":false,\"properties\":{"
+      "\"task_id\":{\"type\":\"string\"},\"state\":{\"type\":\"string\"}}}}]";
+  LlmMessage msgs[3] = {
+    {"user", "{\"event\":{\"text\":\"open README\"}}"},
+    {"assistant", "{\"calls\":[{\"name\":\"read_file\",\"args\":{}}]}"},
+    {"user", "Missing required property path."}
+  };
+  LlmProfile profile;
+  LlmRequest req = {0};
+  LlmRequestBody body;
+  char scratch[8192];
+  char err[256] = "";
+  int rc = 0;
+
+  memset(&profile, 0, sizeof(profile));
+  snprintf(profile.model, sizeof(profile.model), "model-v2");
+  profile.max_output_tokens = 1024;
+  req.text = "flat fallback prompt";
+  req.system = "You are a concise tool agent.";
+  req.messages = msgs;
+  req.message_count = 3U;
+  req.tools_json = tools_json;
+  req.allow_text_message = 1;
+
+  /* 1. Anthropic: system + cache_control, tools + cache_control on last,
+   * task.update mapped to task_update, 3 messages. */
+  rc |= expect(llm_request_body_build_ex(&profile, "http", &req, 1,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "Anthropic structured body builds");
+  rc |= expect_substr(body.data,
+                      "\"system\":[{\"type\":\"text\",\"text\":\"You are a concise tool agent.\",\"cache_control\":{\"type\":\"ephemeral\"}}]",
+                      "Anthropic emits prompt-cacheable system block");
+  rc |= expect_substr(body.data, "\"name\":\"read_file\"",
+                      "Anthropic includes read_file tool");
+  rc |= expect_substr(body.data,
+                      "\"name\":\"task_update\",\"description\":\"Update task state.\",\"input_schema\":",
+                      "Anthropic maps task.update to wire-safe task_update");
+  rc |= expect_substr(body.data, "\"cache_control\":{\"type\":\"ephemeral\"}}]",
+                      "Anthropic attaches cache_control to final tool");
+  rc |= expect_substr(body.data, "\"role\":\"assistant\",\"content\":",
+                      "Anthropic preserves multi-turn assistant repair message");
+  llm_request_body_free(&body);
+
+  /* 2. OpenAI Chat: system message + tools + 3 turns. */
+  rc |= expect(llm_request_body_build_ex(&profile, "openai_chat", &req, 1,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "OpenAI Chat structured body builds");
+  rc |= expect_substr(body.data,
+                      "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\"",
+                      "OpenAI Chat emits native function tools");
+  rc |= expect_substr(body.data, "\"name\":\"task_update\"",
+                      "OpenAI Chat maps task.update to task_update");
+  rc |= expect_substr(body.data,
+                      "\"messages\":[{\"role\":\"system\",\"content\":\"You are a concise tool agent.\"},{\"role\":\"user\"",
+                      "OpenAI Chat leads messages with system prompt");
+  llm_request_body_free(&body);
+
+  /* 3. OpenAI Responses: instructions + flat function tools + input array. */
+  rc |= expect(llm_request_body_build_ex(&profile, "openai_responses", &req, 1,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "OpenAI Responses structured body builds");
+  rc |= expect_substr(body.data,
+                      "\"instructions\":\"You are a concise tool agent.\"",
+                      "OpenAI Responses sets instructions from system");
+  rc |= expect_substr(body.data,
+                      "\"tools\":[{\"type\":\"function\",\"name\":\"read_file\"",
+                      "OpenAI Responses emits Responses-shape function tools");
+  rc |= expect_substr(body.data, "\"role\":\"assistant\",\"content\":",
+                      "OpenAI Responses preserves multi-turn input array");
+  llm_request_body_free(&body);
+
+  /* 4. Gemini: systemInstruction, assistant->model, functionDeclarations with
+   * additionalProperties stripped and responseMimeType omitted. */
+  rc |= expect(llm_request_body_build_ex(&profile, "gemini_key", &req, 1,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "Gemini structured body builds");
+  rc |= expect_substr(body.data,
+                      "\"systemInstruction\":{\"parts\":[{\"text\":\"You are a concise tool agent.\"}]}",
+                      "Gemini emits systemInstruction");
+  rc |= expect_substr(body.data, "\"role\":\"model\",\"parts\":[",
+                      "Gemini maps assistant role to model");
+  rc |= expect_substr(body.data, "\"functionDeclarations\":[{\"name\":\"read_file\"",
+                      "Gemini emits functionDeclarations");
+  rc |= expect_no_substr(body.data, "additionalProperties",
+                         "Gemini strips additionalProperties from parameter schemas");
+  rc |= expect_no_substr(body.data, "responseMimeType",
+                         "Gemini omits responseMimeType when native tools are declared");
+  llm_request_body_free(&body);
+
+  /* 4b. Gemini strips draft-07 conditional keywords (allOf/if/then/const,
+   * $schema, oneOf, not) while preserving argument names inside properties
+   * and normalizing nullable type arrays like ["string","null"]. */
+  {
+    static const char complex_tools[] =
+        "[{\"name\":\"gcal\",\"description\":\"Calendar.\","
+        "\"args\":{\"$schema\":\"https://json-schema.org/draft-07/schema#\","
+        "\"type\":\"object\",\"required\":[\"op\"],\"additionalProperties\":false,"
+        "\"properties\":{"
+        "\"op\":{\"type\":\"string\",\"enum\":[\"start\"]},"
+        "\"if\":{\"type\":[\"string\",\"null\"],\"description\":\"Arg literally named if.\"}},"
+        "\"allOf\":[{\"if\":{\"properties\":{\"op\":{\"const\":\"start\"}}},"
+        "\"then\":{\"required\":[\"if\"]}}],"
+        "\"not\":{\"required\":[\"bad\"]}}}]";
+    LlmRequest gcal_req = req;
+    gcal_req.tools_json = complex_tools;
+    rc |= expect(llm_request_body_build_ex(&profile, "gemini_key", &gcal_req, 1,
+                                           scratch, sizeof(scratch), &body,
+                                           err, sizeof(err)) == 0,
+                 "Gemini complex gcal-style schema builds");
+    rc |= expect_no_substr(body.data, "\"allOf\"",
+                           "Gemini strips allOf conditional rules");
+    rc |= expect_no_substr(body.data, "\"then\"",
+                           "Gemini strips then keyword");
+    rc |= expect_no_substr(body.data, "\"const\"",
+                           "Gemini strips const keyword");
+    rc |= expect_no_substr(body.data, "\"not\"",
+                           "Gemini strips not keyword");
+    rc |= expect_no_substr(body.data, "\"$schema\"",
+                           "Gemini strips $schema keyword");
+    rc |= expect_substr(body.data,
+                        "\"if\":{\"type\":\"string\",\"description\":\"Arg literally named if.\",\"nullable\":true}",
+                        "Gemini preserves property named if and normalizes nullable type array");
+    llm_request_body_free(&body);
+  }
+
+  /* 5. Profile tool_calling=prompt falls back to flat prompt with no tools. */
+  profile.tool_calling = LLM_TOOL_CALLING_PROMPT;
+  rc |= expect(llm_request_body_build_ex(&profile, "http", &req, 0,
+                                         scratch, sizeof(scratch), &body,
+                                         err, sizeof(err)) == 0,
+               "prompt-mode override builds flat body");
+  rc |= expect_substr(body.data, "flat fallback prompt",
+                      "prompt-mode override sends flat fallback text");
+  rc |= expect_no_substr(body.data, "\"tools\":",
+                         "prompt-mode override omits native tools");
+  llm_request_body_free(&body);
   return rc;
 }

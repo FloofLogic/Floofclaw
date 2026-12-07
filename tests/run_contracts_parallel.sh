@@ -8,26 +8,35 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 
 worker_one_tests=(
-  tests/test_cli_output_modes.sh
-  tests/test_local_client_api.sh
+  tests/test_action_sandbox.sh
+  tests/test_floofclaw_nextgen.sh
+  tests/test_git_worktree.sh
+  tests/test_web_search.sh
   tests/test_config_cli.sh
-  tests/test_managed_handle_restart.sh
 )
 worker_two_tests=(
-  tests/test_version_contract.sh
-  tests/test_action_cli.sh
-  tests/test_bus_typed_ingress.sh
   tests/test_manage_hermes_completion.sh
+  tests/test_assistant_floop.sh
+  tests/test_cli_output_modes.sh
+  tests/test_run_anywhere_cli.sh
+  tests/test_policy_gate.sh
+  tests/test_bus_typed_ingress.sh
+  tests/test_version_contract.sh
 )
 worker_three_tests=(
+  tests/test_action_cli.sh
+  tests/test_local_client_api.sh
+  tests/test_managed_handle_restart.sh
+  tests/test_mixed_floops.sh
+  tests/test_telegram_transport.sh
   tests/test_web_read_action.sh
   tests/test_tokenwatch_app.sh
-  tests/test_telegram_transport.sh
+  tests/test_pulse_app.sh
   tests/test_gcal_result_text.sh
+  tests/test_docs_index.sh
 )
 worker_four_tests=(
   tests/test_mcp_generation.sh
-  tests/test_action_sandbox.sh
 )
 
 # These are run directly by `make test` or `make test-build-contracts` rather

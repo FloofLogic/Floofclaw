@@ -64,5 +64,8 @@ int rt_action_runtime_complete(RtRun *r, const char *rid, const RtActionDef *def
 int rt_action_subprocess_launch(RtRun *r, const char *rid, const RtActionDef *def,
                                const char *task_id, const char *args,
                                RtJobRunner *runner);
+int rt_action_policy_gate_launch(RtRun *r, RtPendingAction *p,
+                                 const RtActionDef *def, const char *args,
+                                 RtJobRunner *runner);
 
 #endif

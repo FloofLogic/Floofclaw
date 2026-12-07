@@ -1,7 +1,6 @@
 #include "test_support.h"
 
 #include "../../runtime/llm/llm.h"
-#include "../../runtime/llm/pricing.h"
 #include "../../runtime/llm/provider_limit.h"
 #include "../../runtime/secure/auth.h"
 #include "../../runtime/secure/action_secret_broker.h"
@@ -54,18 +53,18 @@ int provider_registry_parses_openrouter_auth_env_and_limits(void) {
                "openrouter auth endpoint parsed");
   rc |= expect(strcmp(provider.auth_env, "OPENROUTER_API_KEY") == 0,
                "openrouter auth env parsed");
-  rc |= expect(provider.rpm_limit == 15, "openrouter rpm limit parsed");
-  rc |= expect(provider.daily_limit == 500, "openrouter daily limit parsed");
+  rc |= expect(provider.rpm_limit == 60, "openrouter rpm limit parsed");
+  rc |= expect(provider.daily_limit == 2000, "openrouter daily limit parsed");
   rc |= expect(llm_load_provider("gemini_key", &provider) == 0,
                "gemini provider loads");
   rc |= expect(strcmp(provider.kind, "gemini_key") == 0,
                "gemini provider kind parsed");
   rc |= expect(strcmp(provider.auth_env, "GEMINI_API_KEY") == 0,
                "gemini auth env parsed");
-  rc |= expect(provider.rpm_limit == 15, "gemini rpm limit parsed");
-  rc |= expect(provider.daily_limit == 500, "gemini daily limit parsed");
-  rc |= expect(provider.daily_usd_limit < 0.0,
-               "providers without a dollar guard remain unlimited");
+  rc |= expect(provider.rpm_limit == 60, "gemini rpm limit parsed");
+  rc |= expect(provider.daily_limit == 2000, "gemini daily limit parsed");
+  rc |= expect(provider.daily_token_limit < 0,
+               "providers without a token cap remain unlimited");
   rc |= expect(llm_load_provider("openai_key", &provider) == 0,
                "official OpenAI provider loads");
   rc |= expect(strcmp(provider.kind, "openai_chat") == 0,
@@ -73,122 +72,88 @@ int provider_registry_parses_openrouter_auth_env_and_limits(void) {
   return rc;
 }
 
-int provider_pricing_and_daily_usd_budget_are_conservative(void) {
-  char *saved_pricing = capture_env_value("FCLAW_PRICING");
+int provider_daily_token_budget_is_conservative(void) {
   char *saved_registry = capture_env_value("FCLAW_LLM_REGISTRY");
-  LlmPricingCatalog catalog;
   LlmProvider provider;
   LlmProfile profile;
-  LlmRequest request = {"hello", NULL, 0U};
+  LlmRequest request = {.text = "hello"};
   LlmUsage usage;
   char raw[512];
   char *state = NULL;
-  double usd = 0.0;
-  long long micros = 0;
   time_t day1 = local_midday(2026, 5, 19);
   time_t day2 = local_midday(2026, 5, 20);
   int rc = 0;
 
   rc |= test_reset_workspace();
   rc |= expect(test_write_file(
-                   "workspace/pricing.json",
-                   "{\"models\":[{\"provider\":\"priced_provider\","
-                   "\"model\":\"priced-model\",\"input\":0.1,"
-                   "\"cached_input\":0.01,\"output\":0.2}]}\n") == 0,
-               "write pricing fixture");
-  rc |= expect(test_write_file(
                    "workspace/registry.json",
-                   "{\"providers\":[{\"id\":\"priced_provider\","
+                   "{\"providers\":[{\"id\":\"capped_provider\","
                    "\"kind\":\"openai_compat\",\"url\":\"http://127.0.0.1:1\","
-                   "\"limits\":{\"daily_usd\":0.00015}}]}\n") == 0,
-               "write daily USD provider fixture");
-  (void)setenv("FCLAW_PRICING", "workspace/pricing.json", 1);
+                   "\"limits\":{\"daily_tokens\":1500}},"
+                   "{\"id\":\"retired_usd\",\"kind\":\"openai_compat\","
+                   "\"url\":\"http://127.0.0.1:1\","
+                   "\"limits\":{\"daily_usd\":1.0}},"
+                   "{\"id\":\"negative_tokens\",\"kind\":\"openai_compat\","
+                   "\"url\":\"http://127.0.0.1:1\","
+                   "\"limits\":{\"daily_tokens\":-5}}]}\n") == 0,
+               "write daily token provider fixture");
   (void)setenv("FCLAW_LLM_REGISTRY", "workspace/registry.json", 1);
 
-  rc |= expect(llm_load_provider("priced_provider", &provider) == 0,
-               "provider with daily USD cap loads");
-  rc |= expect(provider.daily_usd_limit == 0.00015,
-               "daily USD cap preserves its decimal value");
-  rc |= expect(llm_pricing_catalog_load(&catalog) == 0,
-               "bounded pricing catalog loads");
-  rc |= expect(llm_pricing_usage_usd(&catalog, "priced_provider",
-                                     "priced-model", 100, 10, 40, 1, 0, 0,
-                                     &usd) == 0,
-               "usage pricing finds exact provider and model");
-  rc |= expect(usd > 0.00000839 && usd < 0.00000841,
-               "cached and uncached tokens receive separate prices");
-  rc |= expect(llm_pricing_usage_usd(&catalog, "priced_provider",
-                                     "priced-model", 100, 10, 40, 1, 20, 1,
-                                     &usd) == 0,
-               "usage pricing accepts reported cache-creation tokens");
-  rc |= expect(usd > 0.00000839 && usd < 0.00000841,
-               "a row without cache_creation_input prices creation at the input rate");
-  rc |= expect(llm_pricing_max_cost_micros(&catalog, "priced_provider",
-                                           "priced-model", 100, 10,
-                                           &micros) == 0 && micros == 12,
-               "pre-dispatch price rounds upward in micro-USD");
+  rc |= expect(llm_load_provider("capped_provider", &provider) == 0 &&
+                   provider.daily_token_limit == 1500,
+               "a daily token cap loads as an integer");
+  {
+    LlmProvider ignored;
+    rc |= expect(llm_load_provider("retired_usd", &ignored) != 0,
+                 "a retired daily_usd cap refuses to load rather than "
+                 "silently uncapping the provider");
+    rc |= expect(llm_load_provider("negative_tokens", &ignored) != 0,
+                 "a negative daily token cap is refused");
+  }
 
   memset(&profile, 0, sizeof(profile));
   snprintf(profile.provider, sizeof(profile.provider), "%s", provider.id);
-  snprintf(profile.model, sizeof(profile.model), "%s", "priced-model");
+  snprintf(profile.model, sizeof(profile.model), "%s", "any-model");
   profile.max_output_tokens = 10;
   memset(&usage, 0, sizeof(usage));
   rc |= expect(llm_provider_limit_reserve_request_at(
                    &provider, &profile, &request, "workspace/logs", day1,
                    &usage, raw, sizeof(raw)) == LLM_PROVIDER_LIMIT_OK,
                "first conservative request reservation fits the daily cap");
+  /* "hello" = 5 bytes + 1024 serializer allowance + 10 output tokens. */
+  rc |= expect(usage.budget_reserved_tokens == 1039,
+               "the ceiling is one token per byte plus allowance plus output");
   memset(&usage, 0, sizeof(usage));
   rc |= expect(llm_provider_limit_reserve_request_at(
                    &provider, &profile, &request, "workspace/logs", day1 + 1,
                    &usage, raw, sizeof(raw)) ==
-                   LLM_PROVIDER_LIMIT_BLOCKED_USD,
+                   LLM_PROVIDER_LIMIT_BLOCKED_TOKENS,
                "second request is blocked before exceeding the daily cap");
-  rc |= expect(strcmp(usage.local_limit_reason, "daily_usd") == 0,
-               "cost block reason is durable artifact metadata");
+  rc |= expect(strcmp(usage.local_limit_reason, "daily_tokens") == 0,
+               "token block reason is durable artifact metadata");
   rc |= expect_substr(raw, "\"error\":\"provider_budget_exceeded\"",
-                      "cost block is loud and machine-readable");
+                      "token block is loud and machine-readable");
+  rc |= expect_substr(raw, "\"daily_tokens_limit\":1500",
+                      "token block names the configured cap");
   rc |= test_read_file(
-      "workspace/logs/provider_limits/priced_provider.json", &state);
-  rc |= expect_substr(state, "\"day_usd_reserved_micros\":105",
+      "workspace/logs/provider_limits/capped_provider.json", &state);
+  rc |= expect_substr(state, "\"day_tokens_reserved\":1039",
                       "state keeps the crash-safe maximum reservation");
   free(state);
-  state = NULL;
   memset(&usage, 0, sizeof(usage));
   rc |= expect(llm_provider_limit_reserve_request_at(
                    &provider, &profile, &request, "workspace/logs", day2,
                    &usage, raw, sizeof(raw)) == LLM_PROVIDER_LIMIT_OK,
-               "the next local day resets the dollar budget");
-
-  snprintf(profile.model, sizeof(profile.model), "%s", "unpriced-model");
-  memset(&usage, 0, sizeof(usage));
-  rc |= expect(llm_provider_limit_reserve_request_at(
-                   &provider, &profile, &request, "workspace/logs", day2 + 1,
-                   &usage, raw, sizeof(raw)) ==
-                   LLM_PROVIDER_LIMIT_BLOCKED_USD,
-               "an active cost cap fails closed for an unpriced model");
-  rc |= expect_substr(raw, "\"reason\":\"daily_usd_unpriced\"",
-                      "unpriced-model rejection names the fix boundary");
-
-  (void)setenv("FCLAW_PRICING", "workspace/no-such-pricing.json", 1);
-  memset(&usage, 0, sizeof(usage));
-  rc |= expect(llm_provider_limit_reserve_request_at(
-                   &provider, &profile, &request, "workspace/logs", day2 + 2,
-                   &usage, raw, sizeof(raw)) ==
-                   LLM_PROVIDER_LIMIT_BLOCKED_USD,
-               "a missing pricing table fails closed under a cost cap");
-  rc |= expect_substr(raw, "\"reason\":\"daily_usd_pricing_unavailable\"",
-                      "a missing table is named apart from an unlisted model");
+               "the next local day resets the token budget");
 
   restore_env_value("FCLAW_LLM_REGISTRY", saved_registry);
-  restore_env_value("FCLAW_PRICING", saved_pricing);
   return rc;
 }
 
 int provider_budget_settles_reported_usage_and_releases_undispatched(void) {
-  char *saved_pricing = capture_env_value("FCLAW_PRICING");
   LlmProvider provider;
   LlmProfile profile;
-  LlmRequest request = {"hello", NULL, 0U};
+  LlmRequest request = {.text = "hello"};
   LlmUsage usage;
   LlmUsageRecord record;
   char raw[512];
@@ -197,32 +162,24 @@ int provider_budget_settles_reported_usage_and_releases_undispatched(void) {
   int rc = 0;
 
   rc |= test_reset_workspace();
-  rc |= expect(test_write_file(
-                   "workspace/pricing.json",
-                   "{\"models\":[{\"provider\":\"settle_provider\","
-                   "\"model\":\"settle-model\",\"input\":0.1,"
-                   "\"cached_input\":0.01,\"cache_creation_input\":0.125,"
-                   "\"output\":0.2}]}\n") == 0,
-               "write settlement pricing fixture");
-  (void)setenv("FCLAW_PRICING", "workspace/pricing.json", 1);
   memset(&provider, 0, sizeof(provider));
   snprintf(provider.id, sizeof(provider.id), "settle_provider");
   provider.rpm_limit = -1;
   provider.daily_limit = -1;
-  provider.daily_usd_limit = 1.0;
+  provider.daily_token_limit = 100000;
   memset(&profile, 0, sizeof(profile));
   snprintf(profile.provider, sizeof(profile.provider), "%s", provider.id);
   snprintf(profile.model, sizeof(profile.model), "settle-model");
   profile.max_output_tokens = 10;
 
-  /* Reported usage replaces the ceiling with the priced actual cost. */
+  /* Reported usage replaces the ceiling with the reported tokens. */
   memset(&usage, 0, sizeof(usage));
   rc |= expect(llm_provider_limit_reserve_request_at(
                    &provider, &profile, &request, "workspace/logs", day1,
                    &usage, raw, sizeof(raw)) == LLM_PROVIDER_LIMIT_OK,
-               "reservation under a dollar cap is granted");
+               "reservation under a token cap is granted");
   rc |= expect(usage.budget_outcome == LLM_BUDGET_KEPT &&
-                   usage.budget_reserved_micros == 105,
+                   usage.budget_reserved_tokens == 1039,
                "the reservation records its ceiling as kept");
   usage.request_dispatched = 1;
   usage.input_tokens = 100;
@@ -236,12 +193,12 @@ int provider_budget_settles_reported_usage_and_releases_undispatched(void) {
                    &usage) == 0,
                "settlement with reported usage succeeds");
   rc |= expect(usage.budget_outcome == LLM_BUDGET_SETTLED &&
-                   usage.budget_settled_micros == 9,
-               "settlement prices uncached, cached, created, and output tokens");
+                   usage.budget_settled_tokens == 110,
+               "settlement charges input (cached included) plus output tokens");
   rc |= test_read_file(
       "workspace/logs/provider_limits/settle_provider.json", &state);
-  rc |= expect_substr(state, "\"day_usd_reserved_micros\":9",
-                      "the ledger holds the actual cost, not the ceiling");
+  rc |= expect_substr(state, "\"day_tokens_reserved\":110",
+                      "the ledger holds the actual tokens, not the ceiling");
   free(state);
   state = NULL;
 
@@ -256,11 +213,11 @@ int provider_budget_settles_reported_usage_and_releases_undispatched(void) {
                    &usage) == 0,
                "settlement of an undispatched request succeeds");
   rc |= expect(usage.budget_outcome == LLM_BUDGET_RELEASED &&
-                   usage.budget_settled_micros == 0,
+                   usage.budget_settled_tokens == 0,
                "an undispatched request is released");
   rc |= test_read_file(
       "workspace/logs/provider_limits/settle_provider.json", &state);
-  rc |= expect_substr(state, "\"day_usd_reserved_micros\":9",
+  rc |= expect_substr(state, "\"day_tokens_reserved\":110",
                       "the released reservation leaves the ledger unchanged");
   free(state);
   state = NULL;
@@ -280,7 +237,7 @@ int provider_budget_settles_reported_usage_and_releases_undispatched(void) {
                "an ambiguous failure keeps its reservation");
   rc |= test_read_file(
       "workspace/logs/provider_limits/settle_provider.json", &state);
-  rc |= expect_substr(state, "\"day_usd_reserved_micros\":114",
+  rc |= expect_substr(state, "\"day_tokens_reserved\":1149",
                       "the kept ceiling stays charged to the day");
   free(state);
   state = NULL;
@@ -292,7 +249,7 @@ int provider_budget_settles_reported_usage_and_releases_undispatched(void) {
                    &usage) == 0 && usage.budget_outcome == LLM_BUDGET_NONE,
                "a call without a reservation is a settlement no-op");
 
-  /* The ledger field the settlement prices is optional on older records. */
+  /* The cache-creation ledger field is optional on older records. */
   rc |= expect(llm_usage_record_parse(
                    "{\"ts\":\"2026-09-02T00:00:00Z\",\"floop\":\"hello\","
                    "\"run_id\":\"run_001\",\"call_seq\":1,\"agent\":\"chat\","
@@ -322,7 +279,6 @@ int provider_budget_settles_reported_usage_and_releases_undispatched(void) {
                    record.provider_cache_creation_input_tokens_reported == 0,
                "a pre-0.31.0 record without the field still parses");
 
-  restore_env_value("FCLAW_PRICING", saved_pricing);
   return rc;
 }
 
@@ -373,12 +329,11 @@ int provider_limit_windows_never_roll_backward(void) {
   return rc;
 }
 
-int provider_media_reservation_uses_the_table_allowance(void) {
-  char *saved_pricing = capture_env_value("FCLAW_PRICING");
+int provider_media_reservation_uses_the_fixed_allowance(void) {
   LlmProvider provider;
   LlmProfile profile;
   LlmMedia media[2];
-  LlmRequest request = {"hello", media, 2U};
+  LlmRequest request = {.text = "hello", .media = media, .media_count = 2U};
   LlmUsage usage;
   char raw[512];
   char *state = NULL;
@@ -391,53 +346,29 @@ int provider_media_reservation_uses_the_table_allowance(void) {
   media[0].size_bytes = 4096;
   snprintf(media[1].media_type, sizeof(media[1].media_type), "image/jpeg");
   media[1].size_bytes = 8192;
-  rc |= expect(test_write_file(
-                   "workspace/pricing_media.json",
-                   "{\"media_input_tokens_per_item\":100,"
-                   "\"models\":[{\"provider\":\"media_provider\","
-                   "\"model\":\"media-model\",\"input\":0.1,"
-                   "\"cached_input\":0.01,\"output\":0.2}]}\n") == 0,
-               "write pricing fixture with a media allowance");
-  rc |= expect(test_write_file(
-                   "workspace/pricing_no_media.json",
-                   "{\"models\":[{\"provider\":\"media_provider\","
-                   "\"model\":\"media-model\",\"input\":0.1,"
-                   "\"cached_input\":0.01,\"output\":0.2}]}\n") == 0,
-               "write pricing fixture without a media allowance");
   memset(&provider, 0, sizeof(provider));
   snprintf(provider.id, sizeof(provider.id), "media_provider");
   provider.rpm_limit = -1;
   provider.daily_limit = -1;
-  provider.daily_usd_limit = 1.0;
+  provider.daily_token_limit = 100000;
   memset(&profile, 0, sizeof(profile));
   snprintf(profile.provider, sizeof(profile.provider), "%s", provider.id);
   snprintf(profile.model, sizeof(profile.model), "media-model");
   profile.max_output_tokens = 10;
 
-  (void)setenv("FCLAW_PRICING", "workspace/pricing_media.json", 1);
   memset(&usage, 0, sizeof(usage));
   rc |= expect(llm_provider_limit_reserve_request_at(
                    &provider, &profile, &request, "workspace/logs", day1,
                    &usage, raw, sizeof(raw)) == LLM_PROVIDER_LIMIT_OK,
-               "media under a cost cap is admitted when the table bounds it");
-  rc |= expect(usage.budget_reserved_micros == 125,
-               "each media item reserves the table's per-item allowance");
+               "media under a token cap is admitted");
+  rc |= expect(usage.budget_reserved_tokens ==
+                   5 + 1024 + 2 * LLM_MEDIA_INPUT_TOKENS_PER_ITEM + 10,
+               "each media item reserves the fixed per-item allowance");
   rc |= test_read_file(
       "workspace/logs/provider_limits/media_provider.json", &state);
-  rc |= expect_substr(state, "\"day_usd_reserved_micros\":125",
+  rc |= expect_substr(state, "\"day_tokens_reserved\":17423",
                       "the media allowance is charged to the day ledger");
   free(state);
-
-  (void)setenv("FCLAW_PRICING", "workspace/pricing_no_media.json", 1);
-  memset(&usage, 0, sizeof(usage));
-  rc |= expect(llm_provider_limit_reserve_request_at(
-                   &provider, &profile, &request, "workspace/logs", day1 + 1,
-                   &usage, raw, sizeof(raw)) == LLM_PROVIDER_LIMIT_BLOCKED_USD,
-               "media fails closed when the table declines to bound it");
-  rc |= expect_substr(raw, "\"reason\":\"daily_usd_unpriced_media\"",
-                      "unbounded media keeps its own rejection reason");
-
-  restore_env_value("FCLAW_PRICING", saved_pricing);
   return rc;
 }
 
@@ -477,6 +408,46 @@ int model_profile_output_tokens_default_override_and_bound(void) {
   rc |= expect_substr(err, "between 1 and 16384",
                       "profile failure names the accepted bound");
   restore_env_value("FCLAW_MODEL_PROFILES", saved);
+  return rc;
+}
+
+int model_profile_tool_calling_parses_auto_native_prompt_and_rejects_bad(void) {
+  char *saved_profiles = capture_env_value("FCLAW_MODEL_PROFILES");
+  LlmProfile profile;
+  char err[256] = "";
+  int rc = 0;
+
+  rc |= test_reset_workspace();
+  rc |= expect(test_write_file(
+                   "workspace/tool_calling_profiles.json",
+                   "{\"version\":1,\"profiles\":["
+                   "{\"id\":\"p_default\",\"provider\":\"mock\",\"model\":\"m\"},"
+                   "{\"id\":\"p_auto\",\"provider\":\"mock\",\"model\":\"m\",\"tool_calling\":\"auto\"},"
+                   "{\"id\":\"p_native\",\"provider\":\"mock\",\"model\":\"m\",\"tool_calling\":\"native\"},"
+                   "{\"id\":\"p_prompt\",\"provider\":\"mock\",\"model\":\"m\",\"tool_calling\":\"prompt\"},"
+                   "{\"id\":\"p_bad\",\"provider\":\"mock\",\"model\":\"m\",\"tool_calling\":\"magic\"}"
+                   "]}\n") == 0,
+               "write tool_calling profile fixture");
+  (void)setenv("FCLAW_MODEL_PROFILES", "workspace/tool_calling_profiles.json", 1);
+
+  rc |= expect(llm_load_profile("p_default", &profile) == 0 &&
+                   profile.tool_calling == LLM_TOOL_CALLING_AUTO,
+               "omitted tool_calling defaults to auto");
+  rc |= expect(llm_load_profile("p_auto", &profile) == 0 &&
+                   profile.tool_calling == LLM_TOOL_CALLING_AUTO,
+               "explicit auto tool_calling parses");
+  rc |= expect(llm_load_profile("p_native", &profile) == 0 &&
+                   profile.tool_calling == LLM_TOOL_CALLING_NATIVE,
+               "native tool_calling parses");
+  rc |= expect(llm_load_profile("p_prompt", &profile) == 0 &&
+                   profile.tool_calling == LLM_TOOL_CALLING_PROMPT,
+               "prompt tool_calling parses");
+  rc |= expect(llm_load_profile_with_error("p_bad", &profile, err,
+                                           sizeof(err)) != 0,
+               "unknown tool_calling value fails loudly");
+  rc |= expect_substr(err, "auto, native, or prompt",
+                      "tool_calling error names accepted values");
+  restore_env_value("FCLAW_MODEL_PROFILES", saved_profiles);
   return rc;
 }
 

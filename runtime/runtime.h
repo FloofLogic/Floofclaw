@@ -55,6 +55,9 @@
 /* Durable state-store ceilings. These are boundary contracts, not private
  * array trivia: overflow behavior is exercised by the robustness suite. */
 #define OPERATION_MAX_ITEMS 128
+#define POLICY_MAX_ITEMS 32
+#define RT_POLICY_ARGS_MAX (RT_LARGE * 2)
+#define RT_POLICY_TIMEOUT_MS_DEFAULT 5000
 #define AFFAIR_MAX_ITEMS     32
 /* Completion-token length in hex characters (32 random bytes). */
 #define RT_OPERATION_TOKEN_HEX 64
@@ -139,6 +142,10 @@ typedef struct {
    * rendered catalog and rejected at dispatch. Listing an id the registry
    * does not hold is inert, so one config travels across branches. */
   int force_disabled;
+  /* action.json "require_approval": true OR listed under config.policy.actions.
+   * When set, the action cannot execute until the configured external policy
+   * gate approves it (fail-closed if no policy.gate is configured). */
+  int require_approval;
   int timeout_ms;
   /* action.json "contract":"managed_operation" — the action implements
    * the detached-operation lifecycle (immediate finished(result) or
@@ -186,7 +193,34 @@ typedef struct {
    * of every action definition preserves the small-stack registry budget. */
   RtActionCachedConfig cached_configs[RT_ACTION_TYPED_CONFIG_MAX];
   size_t cached_config_count;
+  /* Optional external policy gate from config/floofclaw_config.json "policy".
+   * Resolved and validated once at startup. */
+  char policy_gate_argv0[RT_SMALL];
+  char policy_gate_arg[PATH_MAX];
+  int policy_timeout_ms;
 } RtActionRegistry;
+
+/* Frozen deferred policy record (never contains the secret token). */
+typedef struct {
+  char decision_id[RT_SMALL];
+  char status[RT_SMALL];
+  char action[RT_SMALL];
+  char args_json[RT_POLICY_ARGS_MAX];
+  char source_agent[RT_SMALL];
+  char request_id[RT_SMALL];
+  char run_id[RT_SMALL];
+  char context_id[RT_MED];
+  char channel[RT_SMALL];
+  char adapter_id[RT_SMALL];
+  char origin_event_id[RT_SMALL];
+  char ref_json[RT_MED];
+  char task_id[RT_SMALL];
+  long long work_rev;
+  char trigger_event_id[RT_SMALL];
+  char reason[RT_MED];
+  long long created_ms;
+  long long resolved_ms;
+} RtPolicySnapshot;
 
 /* Durable managed-operation record. A completion claim trusts only the
  * inbound operation id + token, then resolves every other field from
@@ -236,6 +270,14 @@ typedef struct {
   uint64_t action_allow_mask;
   unsigned char action_ids[RT_MAX_ACTIONS];
   size_t action_count;
+  /* Optional progressive-discovery subset (agent.json "bootstrap_actions").
+   * When present, turn 1 declares only these actions in the model-facing tool
+   * catalog while action_allow_mask remains the full authorization grant;
+   * authorized actions subsequently returned by action_list(name=...) are
+   * deterministically appended to the end of the catalog. */
+  int has_bootstrap_actions;
+  unsigned char bootstrap_action_ids[RT_MAX_ACTIONS];
+  size_t bootstrap_action_count;
   int listen_memory;
   int listen_tasks;
   int listen_affairs;
@@ -308,7 +350,11 @@ typedef struct {
    * never reaches the projector. */
   char memory_json[RT_LARGE];
   int memory_compaction_due;
-  char memory_compaction_json[RT_XL];
+  /* On-demand bounded copy of the active memory_compaction_requested payload
+   * (capped at RT_MEMORY_COMPACTION_PAYLOAD_MAX - 1). Non-compacting runs
+   * leave this NULL and allocate nothing, saving 64 KiB per active run slot.
+   * Owned by this context and released on compaction completion or run free. */
+  char *memory_compaction_json;
   /* Affair watcher: when the inbound user_message carried an affair_id
    * (manual review or watcher fire), the runtime stashes it here so
    * downstream phases can project an affair_review request and link
@@ -398,6 +444,7 @@ void rt_apply_event_to_context(RtContext *ctx, const char *type, const char *pay
 /* Release the optional run-owned compact media reference. Safe on NULL and
  * idempotent; scheduler retirement is the ordinary owner boundary. */
 void rt_context_clear_media_ref(RtContext *ctx);
+void rt_context_clear_memory_compaction(RtContext *ctx);
 /* Write the per-run state.json from current ctx fields. No event-log
  * re-read; ctx is already up to date because rt_apply_event_to_context
  * runs at every append. */
@@ -533,6 +580,18 @@ int  rt_operation_work_rev_of(const char *operation_id, long long *out_rev);
 int  rt_operation_channel_of(const char *operation_id, char *out, size_t out_len);
 int  rt_operation_context_id_of(const char *operation_id, char *out, size_t out_len);
 int  rt_operation_generate_token(char *out, size_t out_len);
+int  rt_policy_is_event_type(const char *type);
+int  rt_policy_save_pending(const RtPolicySnapshot *snap, const char *token);
+int  rt_policy_apply_event(const char *type, const char *payload_json);
+int  rt_policy_status(const char *decision_id, char *status_out, size_t status_len);
+int  rt_policy_token_matches(const char *decision_id, const char *token);
+int  rt_policy_snapshot(const char *decision_id, RtPolicySnapshot *out);
+int  rt_policy_publish_decision_claim(const char *decision_id,
+                                      const char *token,
+                                      const char *decision,
+                                      const char *reason);
+int  rt_policy_list_json(char *out, size_t out_len, int pending_only);
+int  rt_policy_cli_main(int argc, char **argv);
 /* Janitor retention guard for workspace/bus/processed pruning: 1 while
  * the envelope is a completion claim whose operation is still running.
  * Implemented in ports.c (it owns envelope shapes). */
@@ -603,6 +662,9 @@ int  rt_tasks_archive_completed_for_context(const char *context_id);
  * written, or -1 if a required name has no deployment value. */
 int  rt_action_resolve_config(const RtActionDef *def, void *out_buf,
                               size_t entry_len);
+int  rt_action_resolve_config_cached(const RtActionRegistry *reg,
+                                     const RtActionDef *def,
+                                     char *out_buf, size_t entry_len);
 const char *rt_action_cached_config(const RtActionRegistry *reg,
                                     const char *action_id,
                                     const char *name);
@@ -680,6 +742,11 @@ int rt_action_render_registry(const RtActionRegistry *reg,
                               char *out, size_t out_len);
 int rt_action_render_available(const RtActionRegistry *reg, const RtAgentMeta *meta,
                               char *out, size_t out_len);
+int rt_action_render_available_with_discovered(const RtActionRegistry *reg,
+                                               const RtAgentMeta *meta,
+                                               const unsigned char *discovered_ids,
+                                               size_t discovered_count,
+                                               char *out, size_t out_len);
 int rt_action_render_allowed_ids(const RtActionRegistry *reg,
                                  const RtAgentMeta *meta,
                                  char *out, size_t out_len);
@@ -690,10 +757,6 @@ int rt_view_main(int argc, char **argv);
 int rt_usage_main(int argc, char **argv);
 int rt_usage_projection_json(char *out, size_t out_len);
 int rt_usage_client_json(char *out, size_t out_len);
-int rt_pulse_projection_json(const char *root, long long now_ms,
-                             int message_limit, int run_limit,
-                             char *out, size_t out_len,
-                             char *err, size_t err_len);
 int rt_cacheview_main(int argc, char **argv);
 int rt_internal_main(int argc, char **argv);
 const char *rt_exe_path(void);

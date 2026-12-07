@@ -1,4 +1,5 @@
 # Runstate Spec v1.3.8
+<!-- ai-doc: category=contracts | tasks="Inspect immutable runstate.json scheduling and crash-recovery envelope specification" | tags="runstate, runstate-v1-3-8, runstate-json" -->
 
 Status: official immutable runtime contract.
 

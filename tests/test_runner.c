@@ -91,6 +91,9 @@ static const BudgetOverride kBudgetOverrides[] = {
    * fsynced between them. Measured 320-480ms. */
   { "floofclaw_agent_repairs_a_normalizer_rejection", 1500 },
   { "floofclaw_repair_budget_is_bounded", 1500 },
+  { "floofclaw_precommit_repairs_unknown_action", 1500 },
+  { "floofclaw_precommit_repairs_missing_required_argument", 1500 },
+  { "floofclaw_precommit_repairs_wrong_argument_type", 1500 },
   /* Forks a resolver child and polls its pipe; the real-host lookup and
    * process spawn dominate. */
   { "net_async_resolver_reports_through_a_pollable_fd", 3000 },
@@ -107,10 +110,18 @@ static const BudgetOverride kBudgetOverrides[] = {
   { "openclaw_finalize_with_working_memory_is_not_semantically_rejected", 1500 },
   { "manual_affair_review_with_note_add_records_note", 1000 },
   { "manual_affair_review_with_close_marks_affair_closed", 1000 },
+  { "manual_affair_review_with_defer_persists_next_review_at", 1000 },
+  { "affair_review_run_does_not_pollute_memory", 1000 },
   /* Two real split-role manager turns prove result rejection followed by
    * review closure; child launches and durable state fsyncs dominate. */
   { "result_manager_close_is_rejected_and_review_can_close", 3000 },
   { "manual_affair_review_status_only_does_not_add_note", 1000 },
+  /* Drives the shipped floofclaw floop through deterministic preflight +
+   * chat_manager LLM turn + durable APFS fsyncs. */
+  { "modern_chat_message_only_creates_no_work", 1000 },
+  { "idle_chat_does_not_create_an_affair", 1000 },
+  /* Forks a deterministic script-agent subprocess + durable run fsyncs. */
+  { "floop_deterministic_script_step_runs_with_zero_llm_coupling", 1000 },
   /* Builds a registry-max catalog, captures two mock provider requests,
    * and exercises duplicate/unknown/overflow startup boundaries. */
   { "configured_action_catalog_is_ordered_faithful_growable_and_loud", 5000 },

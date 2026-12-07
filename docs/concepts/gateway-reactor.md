@@ -1,4 +1,5 @@
 # Gateway Reactor
+<!-- ai-doc: category=concepts | tasks="Understand the single-threaded poll(2) reactor, FcReactorModule order, jobrunner child processes, per-run state machine, and shutdown" | tags="gateway-reactor, poll-reactor, fc-reactor-module, jobrunner" -->
 
 The gateway is a **single-process, single-thread** reactor over `poll(2)`.
 It's the piece that runs while you're online — what lets IRC pings, WS
@@ -10,6 +11,7 @@ agents and subprocess actions run as short-lived jobs watched through
 daemon startup forks once to create the long-lived gateway process.
 
 ## Main loop
+<!-- ai: id=reactor-main-loop | tasks="Trace collect_fds -> poll(2) -> on_fd -> tick_modules cooperative loop" | tags="reactor-loop, collect-fds" -->
 
 The loop in `runtime/gateway/reactor.c` is structurally:
 
@@ -47,6 +49,7 @@ some module's descriptor went unwatched; sustained growth means the cap is
 too small for that deployment's shape.
 
 ## Modules
+<!-- ai: id=reactor-modules-iface | tasks="Implement or inspect the FcReactorModule callback interface" | tags="fc-reactor-module, module-interface" -->
 
 Every reactor participant implements `FcReactorModule` in
 `runtime/gateway/reactor.h`:
@@ -74,6 +77,7 @@ all return promptly. Long-running work goes into a child whose
 stdout/stderr pipes are observed via the jobrunner module.
 
 ## Registered modules (in tick order)
+<!-- ai: id=reactor-tick-order | tasks="Check exact tick order of bus_wake, jobrunner, bus_intake, runtime, status, affair_watcher, janitor, and adapters" | tags="tick-order, bus-wake, bus-intake, affair-watcher, janitor" -->
 
 Order matters when modules share state.
 
@@ -127,6 +131,7 @@ Order *among* adapters is not semantic — each owns its own socket and delivery
 cursor — so they register in the generated registry's sorted order.
 
 ## Job model
+<!-- ai: id=reactor-job-model | tasks="Inspect supervised child jobs for LLM calls and subprocess actions, limits, and reaping" | tags="jobrunner, child-jobs, rt-job" -->
 
 Every loop step that needs external work becomes a job:
 
@@ -153,6 +158,7 @@ on `workspace/memory/`, file writes, or external state. Future
 becomes a measured problem.
 
 ## Pipe handling
+<!-- ai: id=reactor-pipe-handling | tasks="Check nonblocking stdout/stderr pipe draining, SIGPIPE suppression, and output byte caps" | tags="pipe-draining, job-output-cap" -->
 
 The runtime now uses **pipes** for child stdout/stderr, not redirected
 files. The parent owns the pipe read ends, drains nonblocking on `POLLIN`,
@@ -171,6 +177,7 @@ bytes drain; over-cap triggers `SIGTERM` with `killed_for_output_limit`
 set on the job.
 
 ## Per-run state machine
+<!-- ai: id=reactor-run-state-machine | tasks="Trace scheduler states from intake through agent/action waits to terminal run_done or run_failed" | tags="run-state-machine, scheduler-states" -->
 
 `runtime/runtime_kernel.h`:
 
@@ -216,6 +223,7 @@ static; each nonempty `args_json` is a bounded-lifetime heap-owned compact
 string. Hitting the cap emits a loud `error` event—never silent truncation.
 
 ## Static-shape ownership
+<!-- ai: id=reactor-static-shape | tasks="Inspect fixed scheduler pools, lazy calloc page faulting, and zero hot-path dynamic growth" | tags="static-shape, scheduler-pool" -->
 
 The scheduler's persistent shape is static. Transient parsing and file work
 stay inside the measured per-event heap budget: at most 40 mallocs/event and
@@ -254,6 +262,7 @@ See [Heap budget](../performance/heap-budget.md) for the per-event
 allocation budget and measurement story.
 
 ## Dynamic poll timeout
+<!-- ai: id=reactor-poll-timeout | tasks="Check how deadlines from jobs, affairs, operations, and reconnects compute poll(2) sleep timeout" | tags="poll-timeout, reactor-sleep" -->
 
 The poll timeout is no longer hardcoded. Each module's
 `next_deadline_ms` returns the absolute time it wants its next tick by:
@@ -272,6 +281,7 @@ and uses `max(0, earliest - now)` as the `poll(2)` timeout. So
 never overslept.
 
 ## Channel routing
+<!-- ai: id=reactor-channel-routing | tasks="Follow how channel adapters feed bus inbox and tail workspace/logs/deliveries.jsonl" | tags="channel-routing, deliveries-jsonl" -->
 
 Inbound (`channel → bus`):
 
@@ -300,6 +310,7 @@ Outbound (`runtime → channel`):
   `delivery.adapter_id` match its own (`channel` + `module_id`)
 
 ## Replay protection
+<!-- ai: id=reactor-replay-protection | tasks="Verify gateway startup recovery, outbox reconciliation, and non-duplication of deliveries" | tags="replay-protection, delivery-dedup" -->
 
 Adapters that tail `workspace/logs/deliveries.jsonl` (and IRC's optional
 `narration.jsonl` feed) initialize their cursor at the current EOF and act only
@@ -314,6 +325,7 @@ janitor has rotated the file, and the adapter restarts from the top of the
 fresh one.
 
 ## Shutdown protocol
+<!-- ai: id=reactor-shutdown | tasks="Inspect SIGTERM/SIGINT graceful drain, child termination, and instance lock cleanup" | tags="gateway-shutdown, graceful-drain" -->
 
 On `SIGINT`/`SIGTERM` the reactor loop first stops, so no module receives more
 network or intake callbacks. Shutdown hooks then run in registration order.
@@ -338,6 +350,7 @@ entries remain exactly-once; remote channel transport itself is not
 transactional.
 
 ## DNS
+<!-- ai: id=reactor-dns | tasks="Check nonblocking child-process DNS resolution helper used by TLS adapters" | tags="nonblocking-dns, resolver-child" -->
 
 Outbound adapters call blocking `getaddrinfo` on connection attempts. A failed
 lookup is narrated and enters the shared reconnect backoff; a hung resolver

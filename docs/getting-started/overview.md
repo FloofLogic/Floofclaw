@@ -1,4 +1,5 @@
 # Overview
+<!-- ai-doc: category=overview | tasks="Operational runtime map: gateway modules, uniform managed-operation result flow, and recommended reading order" | tags="operational-overview, reading-order" -->
 
 **Preconditions:** none. Read this page for the runtime map; use
 [Installation and Build](installation-and-build.md) when you are ready to run
@@ -70,7 +71,8 @@ There is no third pattern. See the
 
 - **Floop-configured roles.** A floop may split event kinds across small
   agents, as `floofclaw` does, or deliberately route several kinds back to one
-  agent, as `openclaw` does. The kernel only walks the declared steps.
+  agent, as `assistant` and `coder` do, or mix zero-LLM `script` steps with AI
+  steps. The kernel only walks the declared steps.
 - **Workers underneath.** Codex and Claude Code are subprocess workers
   driven via `manage_codex` / `manage_claude`. FloofClaw is above
   them, not next to them.

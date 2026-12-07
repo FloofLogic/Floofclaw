@@ -1,0 +1,62 @@
+{
+  "id": "git_worktree",
+  "description": "Manage isolated Git worktrees under .fclaw-worktrees/ inside the configured project repository so coding work and tests never collide on the main checkout. Ops: create (new branch + worktree), list, status, diff, merge (fast-forward/merge clean worktree branch back), remove.",
+  "outside_world": true,
+  "config": [
+    {
+      "name": "ALLOWED_PROJECT_ROOT",
+      "key": "allowed_project_root",
+      "kind": "existing_directory",
+      "required": false
+    }
+  ],
+  "args_schema": {
+    "type": "object",
+    "required": [
+      "op"
+    ],
+    "additionalProperties": false,
+    "properties": {
+      "op": {
+        "type": "string",
+        "enum": [
+          "create",
+          "list",
+          "status",
+          "diff",
+          "merge",
+          "remove"
+        ],
+        "description": "Worktree operation to perform."
+      },
+      "name": {
+        "type": "string",
+        "description": "Short safe worktree identifier ([A-Za-z0-9._-]+). Required for create, status, diff, merge, and remove."
+      },
+      "base": {
+        "type": "string",
+        "description": "Optional base commit or ref for op=create (defaults to HEAD)."
+      },
+      "branch": {
+        "type": "string",
+        "description": "Optional new branch name for op=create (defaults to fclaw/wt/<name>)."
+      },
+      "force": {
+        "type": "boolean",
+        "description": "Optional for op=remove: force removal even if the worktree has uncommitted changes."
+      },
+      "delete_branch": {
+        "type": "boolean",
+        "description": "Optional for op=remove: delete the worktree branch after removing the worktree (defaults to true for fclaw/wt/* branches)."
+      }
+    }
+  },
+  "exec": [
+    "bash",
+    "run.sh"
+  ],
+  "timeout_ms": 60000,
+  "contract": "managed_operation",
+  "default_timeout_ms": 120000,
+  "max_timeout_ms": 300000
+}

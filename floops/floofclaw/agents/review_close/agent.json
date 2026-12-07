@@ -1,0 +1,6 @@
+{
+  "id": "review_close",
+  "executor": "script",
+  "actions": [],
+  "listen": ["event", "tasks"]
+}

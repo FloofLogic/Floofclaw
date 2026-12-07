@@ -10,6 +10,7 @@
     "working_memory_append",
     "message"
   ],
+  "repair_attempts": 2,
   "listen": [
     "event",
     "memory",

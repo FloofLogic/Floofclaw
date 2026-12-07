@@ -1,4 +1,5 @@
 # Actions
+<!-- ai-doc: category=concepts | tasks="Author, validate, configure, and trace actions (action.json, args_schema, allowlists, force_disable, run.sh, and managed_operation)" | tags="actions, action-json, args-schema, managed-operation, run-sh" -->
 
 Actions are FloofClaw's tool boundary. Agents do not write files, fetch URLs,
 run shell commands, or deliver user-visible messages directly. Agents emit
@@ -11,6 +12,7 @@ against loaded `action.json` contracts, then executes the action and emits
 terminal lifecycle events.
 
 ## Runtime Shape
+<!-- ai: id=actions-runtime-shape | tasks="Inspect action discovery directories, intrinsic vs subprocess boundaries, and registry layout" | tags="action-registry, intrinsic-actions, subprocess-actions" -->
 
 ```text
 actions/
@@ -42,11 +44,17 @@ floops:
 
 - `gcal` — Google Calendar read/create/update
 - `git_github` — literal-argv Git and GitHub CLI operations with setup checks
+- `git_worktree` — isolated per-task Git worktrees under `.fclaw-worktrees/` (`create | list | status | diff | merge | remove`)
 - `http_call` — bounded HTTP request/response access
 - `manage_codex` — managed Codex worker lifecycle
 - `manage_claude` — managed Claude Code worker lifecycle
 - `manage_hermes` — managed Hermes worker lifecycle
 - `web_read` — Reader-style URL extraction via `pluck`
+
+Any action manifest may also set `"require_approval": true` (or be listed under
+`config/floofclaw_config.json` `policy.actions`) so the kernel enforces an
+external pre-execution policy gate (`allow` | `deny` | `defer`, fail-closed if
+unconfigured). See [Generic policy gates](../reference/policy-gates.md).
 
 `actions/core/` holds runtime primitives. These two areas are the only action
 directories tracked by the repository, apart from the shared MCP bridge at
@@ -91,13 +99,15 @@ catalog is the truth between syncs. See
 ### Delegate actions
 
 `actions/common/manage_codex/` and `actions/common/manage_claude/` are
-runtime-intrinsic actions (`exec: ["runtime", "fc_manage_codex()"]` /
-`fc_manage_claude()`) that wrap an external agent CLI as a managed
-lifecycle. Op kinds: `start | abort | status`. Op state
+subprocess managed-operation actions (`exec: ["bash", "run.sh"]`, sharing
+`actions/common/_lib/managed_worker.sh`) that detach an external agent CLI via
+`fclaw internal detach` and report completion via `fclaw operation complete`.
+Op kinds: `start | abort | status`. Op state
 persists under `workspace/logs/codex_ops/<op_id>/` and
 `workspace/logs/claude_ops/<op_id>/`. A floop's native workers agent
 invokes the action named by its configured `handler`; the runtime dispatches
-the declared managed-operation contract without matching action names. See
+the declared managed-operation contract without matching action names or
+carrying worker CLI code in the C kernel. See
 [Architecture](../architecture.md) and [the floofclaw floop](floofclaw_floop.md).
 
 `manage_codex` also prepends its action-owned `AGENTS.md` to each delegated
@@ -109,6 +119,7 @@ bridge becomes a normal runtime-authored `action_request`; it does not
 implement a second action dispatcher.
 
 ## `action.json`
+<!-- ai: id=action-json-manifest | tasks="Look up every action.json manifest field: id, description, timeout_ms, outside_world, contract, exec, args_schema" | tags="action-manifest, outside-world, timeout-ms" -->
 
 `action.json` is the single source of truth for the action contract:
 
@@ -119,7 +130,7 @@ implement a second action dispatcher.
   "outside_world": true,
   "args_schema": {
     "type": "object",
-    "required": ["op"],
+    "required": ["op", "path", "content"],
     "additionalProperties": false,
     "properties": {
       "op": {
@@ -147,7 +158,11 @@ Runtime-facing fields:
 - `id` is matched against model tool intent before the runtime writes
   `action_request.payload.action`.
 - `outside_world` marks actions that perform outside-world effects.
-- `args_schema` is used for pre-execution argument validation.
+- `args_schema` is used for pre-execution argument validation. A call that
+  fails it is recorded as `action_rejected` (`invalid_args`) and never
+  reaches `action_started`. Any argument the action cannot run without
+  belongs in `required`; a description saying "Required" is guidance for
+  the model, not enforcement.
 - `exec` selects either a subprocess command or a compiled runtime function.
 - `timeout_ms` is the action-specific execution timeout.
 
@@ -164,6 +179,7 @@ eligible catalog cannot fit the prompt boundary, startup fails and names the
 source manifest descriptions/schemas or agent catalog that must be smaller.
 
 ## Where calling guidance lives
+<!-- ai: id=action-calling-guidance | tasks="Verify rule that action usage guidance belongs in action.json descriptions, not prompts" | tags="calling-guidance, manifest-descriptions" -->
 
 **All per-action calling guidance goes in `action.json` — never in an agent
 prompt.** The top-level `description` says when to reach for the action and
@@ -193,6 +209,7 @@ description said only `RFC3339` — correct, and useless. The neighbouring
 See [Philosophy](../PHILOSOPHY.md#actions-own-capability-contracts).
 
 ## Args schema
+<!-- ai: id=action-args-schema | tasks="Check supported JSON Schema subset, required fields, type coercion, and invalid_args refusal" | tags="args-schema, type-coercion, invalid-args" -->
 
 FloofClaw's runtime validator enforces a deliberately small JSON Schema
 subset:
@@ -214,6 +231,7 @@ validation. If `args` is present but is not an object, the model output
 is malformed and no `action_request` is appended.
 
 ## Exec forms
+<!-- ai: id=action-exec-forms | tasks="Compare intrinsic, shell script, and argv command execution forms in action.json" | tags="exec-forms, action-exec-spec" -->
 
 Subprocess actions use:
 
@@ -237,6 +255,7 @@ through a compiled runtime action function table, not dynamic symbol lookup.
 Runtime functions do not create subprocess artifacts.
 
 ## Agent allowlists
+<!-- ai: id=action-allowlists | tasks="Configure per-agent action allowlists and explicit all_actions grants in agent.json" | tags="agent-allowlists, all-actions" -->
 
 LLM-visible and runtime-permitted actions are selected in `floops/<floop>/agents/<id>/agent.json`:
 
@@ -273,8 +292,32 @@ renderer.
 `action_list` remains an ordinary managed action. Without `name` it returns
 the ids authorized by the calling agent's mask. With one returned `name` it
 returns that action's complete authoritative `description` and `args_schema`
-in one result. Restricted agents receive only their restricted ids. The engine
-does not rank or automatically select actions.
+alongside `"discovered_action": "<id>"` in one result. Restricted agents
+receive only their restricted ids. The engine does not rank or automatically
+select actions.
+
+### Progressive tool discovery (`bootstrap_actions`)
+
+An `llm` agent may declare optional `"bootstrap_actions"` alongside `"actions"`
+in `agent.json`:
+
+```json
+{
+  "actions": ["all_actions"],
+  "bootstrap_actions": ["message", "action_list"]
+}
+```
+
+`"actions"` remains the hard authorization allowlist (`action_allow_mask`).
+Without `"bootstrap_actions"`, every authorized action is sent eagerly at turn
+start. With `"bootstrap_actions"`, startup verifies every entry is valid,
+non-duplicated, not `all_actions`, and authorized by `"actions"`. Only the
+bootstrap actions are rendered initially; when a prior turn inspects an
+authorized action through `action_list` with `name`, subsequent turns
+deterministically append that action's schema after the fixed bootstrap prefix.
+Unauthorized or `force_disabled` actions are never promoted. Keeping the
+bootstrap entries first and append-only preserves a byte-identical tool prefix
+for provider prompt caching.
 
 The catalog is deterministic text. Put `{{tools}}` once in the stable part of
 `prompt.md`, before the changing `{{json}}` input, when provider prefix caching
@@ -282,6 +325,7 @@ matters. FloofClaw preserves the bytes and order; whether a provider serves a
 cache hit is provider behavior, not an engine guarantee.
 
 ## Deployment `force_disable`
+<!-- ai: id=action-force-disable | tasks="Disable actions deployment-wide via config/floofclaw_config.json force_disable" | tags="force-disable, deployment-disable" -->
 
 The allowlist is the floop author's control: which actions this agent may
 use. `force_disable` in `config/floofclaw_config.json` is the operator's:
@@ -315,6 +359,7 @@ Complete the setup described in the action's `SETUP_<NAME>.md` or README,
 then delete the id from the list to enable it.
 
 ## Request lifecycle
+<!-- ai: id=action-request-lifecycle | tasks="Trace action_request, action_started, action_succeeded, action_failed, and ambiguous_completion crash recovery" | tags="action-lifecycle, action-request, action-started, ambiguous-completion-action" -->
 
 Agents emit model-facing tool intent as a call:
 
@@ -358,6 +403,13 @@ V1 rejection reasons are:
 - `unknown_action`: not loaded from an enabled area.
 - `not_allowed`: action exists, but the source agent allowlist does not permit it.
 - `invalid_args`: normalized arguments failed the action's `args_schema`.
+
+For an `llm` agent, `unknown_action` and `invalid_args` are also checked
+before the turn commits: the call is never recorded, and the agent's bounded
+output repair receives the exact registry or schema rejection instead (see
+[LLM output repair](floops.md#llm-output-repair)). The runner's checks above
+remain the authority for every source, including `fclaw action exec` and
+script and native agents.
 - `outside_world_denied`: reserved for outside-world policy denial.
 - `duplicate_terminal_request_id`: an already-terminal request id was seen
   again; the runtime records this instead of silently ignoring it.
@@ -471,6 +523,7 @@ crash window — the effect not yet applied, and the effect applied without a
 terminal — for each mutation class.
 
 ## `run.sh` Contract
+<!-- ai: id=action-run-sh-contract | tasks="Implement stdin/stdout JSON envelopes, error fields, exit codes, and secret injection for subprocess actions" | tags="run-sh-contract, stdin-json, action-secret-broker" -->
 
 Subprocess actions read one JSON object from stdin:
 
@@ -683,6 +736,7 @@ operation directory). The terminal result carries the operation's `log_dir`
 when follow-up inspection is needed.
 
 ## Add an Action
+<!-- ai: id=action-add-walkthrough | tasks="Step-by-step recipe for authoring, testing, and enabling a new action directory" | tags="author-action, new-action-recipe" -->
 
 ### 1. Pick the action ID and location
 
@@ -817,6 +871,7 @@ make test
 ```
 
 ## Managed-operation contract
+<!-- ai: id=managed-operation-contract | tasks="Implement data-returning managed_operation actions, completion tokens, deadlines, and operation_result wakes" | tags="managed-operation, operation-result, completion-token" -->
 
 An action that runs detached external work declares it in
 `action.json`:

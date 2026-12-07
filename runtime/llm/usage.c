@@ -1,4 +1,5 @@
 #include "llm.h"
+#include "kind.h"
 
 #include "../support/fsutil.h"
 #include "../support/json.h"
@@ -17,80 +18,114 @@ const char *llm_budget_outcome_name(LlmBudgetOutcome outcome) {
   return "none";
 }
 
-void llm_extract_usage(const char *provider_kind, const char *response_json,
-                       LlmUsage *usage_out) {
-  JsonRef root, usage, details;
+void llm_extract_usage_gemini_ref(const JsonRef *root, LlmUsage *usage_out) {
+  JsonRef usage;
+  long long input_tokens = 0;
+  long long output_tokens = 0;
+  long long total_tokens = 0;
+  long long thought_tokens = 0;
+  if (!root || !usage_out) return;
+  if (json_ref_object_get_object(root, "usageMetadata", &usage) != 0) return;
+  (void)json_ref_object_get_long(&usage, "promptTokenCount", &input_tokens);
+  (void)json_ref_object_get_long(&usage, "candidatesTokenCount", &output_tokens);
+  (void)json_ref_object_get_long(&usage, "totalTokenCount", &total_tokens);
+  /* Gemini bills thinking as output but reports it beside candidates. */
+  if (json_ref_object_get_long(&usage, "thoughtsTokenCount",
+                               &thought_tokens) == 0 && thought_tokens > 0)
+    output_tokens += thought_tokens;
+  usage_out->input_tokens = input_tokens;
+  usage_out->output_tokens = output_tokens;
+  usage_out->total_tokens = total_tokens ? total_tokens : input_tokens + output_tokens;
+  if (json_ref_object_get_long(&usage, "cachedContentTokenCount",
+                               &usage_out->provider_cached_input_tokens) == 0)
+    usage_out->provider_cached_input_tokens_reported = 1;
+}
+
+void llm_extract_usage_openai_chat_ref(const JsonRef *root, LlmUsage *usage_out) {
+  JsonRef usage, details;
   long long prompt_tokens = 0;
   long long completion_tokens = 0;
   long long total_tokens = 0;
+  if (!root || !usage_out) return;
+  if (json_ref_object_get_object(root, "usage", &usage) != 0) return;
+  (void)json_ref_object_get_long(&usage, "prompt_tokens", &prompt_tokens);
+  (void)json_ref_object_get_long(&usage, "completion_tokens", &completion_tokens);
+  (void)json_ref_object_get_long(&usage, "total_tokens", &total_tokens);
+  usage_out->input_tokens = prompt_tokens;
+  usage_out->output_tokens = completion_tokens;
+  usage_out->total_tokens = total_tokens ? total_tokens : prompt_tokens + completion_tokens;
+  if (json_ref_object_get_object(&usage, "prompt_tokens_details", &details) == 0 &&
+      json_ref_object_get_long(&details, "cached_tokens",
+                               &usage_out->provider_cached_input_tokens) == 0)
+    usage_out->provider_cached_input_tokens_reported = 1;
+}
+
+void llm_extract_usage_openai_responses_ref(const JsonRef *root,
+                                            LlmUsage *usage_out) {
+  JsonRef usage, details;
   long long input_tokens = 0;
   long long output_tokens = 0;
-  long long thought_tokens = 0;
+  if (!root || !usage_out) return;
+  if (json_ref_object_get_object(root, "usage", &usage) != 0) return;
+  (void)json_ref_object_get_long(&usage, "input_tokens", &input_tokens);
+  (void)json_ref_object_get_long(&usage, "output_tokens", &output_tokens);
+  usage_out->input_tokens = input_tokens;
+  usage_out->output_tokens = output_tokens;
+  usage_out->total_tokens = input_tokens + output_tokens;
+  if (json_ref_object_get_object(&usage, "input_tokens_details", &details) == 0 &&
+      json_ref_object_get_long(&details, "cached_tokens",
+                               &usage_out->provider_cached_input_tokens) == 0)
+    usage_out->provider_cached_input_tokens_reported = 1;
+}
+
+void llm_extract_usage_anthropic_ref(const JsonRef *root, LlmUsage *usage_out) {
+  JsonRef usage;
+  long long input_tokens = 0;
+  long long output_tokens = 0;
   long long cache_creation_tokens = 0;
+  if (!root || !usage_out) return;
+  if (json_ref_object_get_object(root, "usage", &usage) != 0) return;
+  /* Anthropic's input_tokens is the uncached remainder only; the whole
+   * prompt is that plus both cache counters. Fold them in so the ledger's
+   * input_tokens means the same thing on every provider. */
+  (void)json_ref_object_get_long(&usage, "input_tokens", &input_tokens);
+  (void)json_ref_object_get_long(&usage, "output_tokens", &output_tokens);
+  if (json_ref_object_get_long(&usage, "cache_read_input_tokens",
+                               &usage_out->provider_cached_input_tokens) == 0) {
+    usage_out->provider_cached_input_tokens_reported = 1;
+    if (usage_out->provider_cached_input_tokens > 0)
+      input_tokens += usage_out->provider_cached_input_tokens;
+  }
+  if (json_ref_object_get_long(&usage, "cache_creation_input_tokens",
+                               &cache_creation_tokens) == 0) {
+    usage_out->provider_cache_creation_input_tokens = cache_creation_tokens;
+    usage_out->provider_cache_creation_input_tokens_reported = 1;
+    if (cache_creation_tokens > 0) input_tokens += cache_creation_tokens;
+  }
+  usage_out->input_tokens = input_tokens;
+  usage_out->output_tokens = output_tokens;
+  usage_out->total_tokens = input_tokens + output_tokens;
+}
+
+void llm_extract_usage_anthropic_delta_ref(const JsonRef *root,
+                                           LlmUsage *usage_out) {
+  JsonRef usage;
+  long long output_tokens = 0;
+  if (!root || !usage_out) return;
+  if (json_ref_object_get_object(root, "usage", &usage) != 0) return;
+  if (json_ref_object_get_long(&usage, "output_tokens", &output_tokens) == 0) {
+    usage_out->output_tokens = output_tokens;
+    usage_out->total_tokens = usage_out->input_tokens + usage_out->output_tokens;
+  }
+}
+
+void llm_extract_usage(const char *provider_kind, const char *response_json,
+                       LlmUsage *usage_out) {
+  const LlmKindSpec *spec;
   if (!provider_kind || !usage_out || !response_json) return;
-  if (json_ref_first_object(response_json, &root) != 0) return;
-  if (strcmp(provider_kind, "gemini_key") == 0) {
-    if (json_ref_object_get_object(&root, "usageMetadata", &usage) != 0) return;
-    (void)json_ref_object_get_long(&usage, "promptTokenCount", &input_tokens);
-    (void)json_ref_object_get_long(&usage, "candidatesTokenCount", &output_tokens);
-    (void)json_ref_object_get_long(&usage, "totalTokenCount", &total_tokens);
-    /* Gemini bills thinking as output but reports it beside candidates. */
-    if (json_ref_object_get_long(&usage, "thoughtsTokenCount",
-                                 &thought_tokens) == 0 && thought_tokens > 0)
-      output_tokens += thought_tokens;
-    usage_out->input_tokens = input_tokens;
-    usage_out->output_tokens = output_tokens;
-    usage_out->total_tokens = total_tokens ? total_tokens : input_tokens + output_tokens;
-    if (json_ref_object_get_long(&usage, "cachedContentTokenCount",
-                                 &usage_out->provider_cached_input_tokens) == 0)
-      usage_out->provider_cached_input_tokens_reported = 1;
-    return;
-  }
-  if (json_ref_object_get_object(&root, "usage", &usage) != 0) return;
-  if (strcmp(provider_kind, "openai_chat") == 0 ||
-      strcmp(provider_kind, "openai_compat") == 0) {
-    (void)json_ref_object_get_long(&usage, "prompt_tokens", &prompt_tokens);
-    (void)json_ref_object_get_long(&usage, "completion_tokens", &completion_tokens);
-    (void)json_ref_object_get_long(&usage, "total_tokens", &total_tokens);
-    usage_out->input_tokens = prompt_tokens;
-    usage_out->output_tokens = completion_tokens;
-    usage_out->total_tokens = total_tokens ? total_tokens : prompt_tokens + completion_tokens;
-    if (json_ref_object_get_object(&usage, "prompt_tokens_details", &details) == 0 &&
-        json_ref_object_get_long(&details, "cached_tokens",
-                                 &usage_out->provider_cached_input_tokens) == 0)
-      usage_out->provider_cached_input_tokens_reported = 1;
-  } else if (strcmp(provider_kind, "openai_responses") == 0) {
-    (void)json_ref_object_get_long(&usage, "input_tokens", &input_tokens);
-    (void)json_ref_object_get_long(&usage, "output_tokens", &output_tokens);
-    usage_out->input_tokens = input_tokens;
-    usage_out->output_tokens = output_tokens;
-    usage_out->total_tokens = input_tokens + output_tokens;
-    if (json_ref_object_get_object(&usage, "input_tokens_details", &details) == 0 &&
-        json_ref_object_get_long(&details, "cached_tokens",
-                                 &usage_out->provider_cached_input_tokens) == 0)
-      usage_out->provider_cached_input_tokens_reported = 1;
-  } else {
-    /* Anthropic's input_tokens is the uncached remainder only; the whole
-     * prompt is that plus both cache counters. Fold them in so the ledger's
-     * input_tokens means the same thing on every provider. */
-    (void)json_ref_object_get_long(&usage, "input_tokens", &input_tokens);
-    (void)json_ref_object_get_long(&usage, "output_tokens", &output_tokens);
-    if (json_ref_object_get_long(&usage, "cache_read_input_tokens",
-                                 &usage_out->provider_cached_input_tokens) == 0) {
-      usage_out->provider_cached_input_tokens_reported = 1;
-      if (usage_out->provider_cached_input_tokens > 0)
-        input_tokens += usage_out->provider_cached_input_tokens;
-    }
-    if (json_ref_object_get_long(&usage, "cache_creation_input_tokens",
-                                 &cache_creation_tokens) == 0) {
-      usage_out->provider_cache_creation_input_tokens = cache_creation_tokens;
-      usage_out->provider_cache_creation_input_tokens_reported = 1;
-      if (cache_creation_tokens > 0) input_tokens += cache_creation_tokens;
-    }
-    usage_out->input_tokens = input_tokens;
-    usage_out->output_tokens = output_tokens;
-    usage_out->total_tokens = input_tokens + output_tokens;
-  }
+  spec = llm_kind_find(provider_kind);
+  if (spec && spec->extract_usage)
+    spec->extract_usage(response_json, usage_out);
 }
 
 int llm_usage_record_parse(const char *json, LlmUsageRecord *out) {

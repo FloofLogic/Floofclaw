@@ -1,13 +1,17 @@
 # CLI Reference (current runtime)
+<!-- ai-doc: category=reference | tasks="Exact flags, exit codes, and JSON/human shapes for every public fclaw subcommand" | tags="cli-reference, fclaw-cli, subcommands" -->
 
 Top-level usage:
 
 ```text
+fclaw [--root <dir>] [--dir <dir>] <command> [...]
 fclaw run [-a|-h] [--floop <name>] [--text] TEXT
 fclaw action list [-a|-h]
 fclaw action exec [-a|-h] --name <action> --args '<json-object>'
 fclaw action auth [-a|-h] --name <action> -- <action-owned arguments>
 fclaw operation complete [-a|-h] [--operation-id <id>] [--token <token>] (--result-file <json> | --status <s> [--text <t>])
+fclaw policy decide [-a|-h] [--id <id>] [--token <token>] --decision allow|deny [--reason <text>]
+fclaw policy list [-a|-h] [--all]
 fclaw task cancel [-a|-h] <task_id>
 fclaw replay [-a|-h] <event_log.jsonl>
 fclaw view [-a|-h] [-f] [-d] <run_id|run_dir>
@@ -30,7 +34,33 @@ Top-level dispatch and the summary live in `runtime/main.c`; each command's
 parser and behavior live in the matching `runtime/*_cli.c` or channel/runtime
 module.
 
+### Runtime root (`--root` / `FCLAW_ROOT`) and project directory (`--dir` / `FCLAW_PROJECT_DIR`)
+
+`fclaw` can be invoked from any directory on disk:
+
+- **FloofClaw root** (`config/`, `floops/`, `actions/`, `workspace/`, `.fclaw/`)
+  resolves in order: `--root <dir>`, `$FCLAW_ROOT`, current working directory
+  (when it contains `config/floofclaw_config.json` or `floops/`), or the
+  executable's parent directory (when `<exe>/../floops/` or `<exe>/floops/`
+  exists). Commands needing a runtime root fail loudly with `root_not_found`
+  if none matches; invalid `--root` or `FCLAW_ROOT` values fail loudly with
+  `invalid_root`. (`FCLAW_HOME` remains dedicated to relocating the secret
+  store at `<FCLAW_HOME>/secrets/`.)
+- **Target project directory** (`--dir <dir>` or `$FCLAW_PROJECT_DIR`): when
+  invoked outside `FCLAW_ROOT` (or with explicit `--dir <dir>`), project-facing
+  actions (`read_file`, `read_dir`, `write_file`, `rotate_file`, `bash`,
+  `apply_patch`, `git_github`, `git_worktree`) confine reads, writes, and shell execution to
+  that project directory while durable runtime state (`runs/`, `memory/`,
+  `bus/`, `logs/`, scratch temp dirs) stays under `FCLAW_ROOT/workspace/`. When
+  invoked inside `FCLAW_ROOT` with no `--dir`, actions confine to
+  `FCLAW_ROOT/workspace/` as before. Invalid `--dir` values fail loudly with
+  `invalid_dir`.
+- Caller-relative paths passed to `replay <file>`, `view <run_dir>`, and
+  `operation complete --result-file <file>` resolve against the caller's
+  original directory before entering `FCLAW_ROOT`.
+
 ## Output contract
+<!-- ai: id=cli-output-contract | tasks="Verify -a default JSON/JSONL, -h human output, conflict exit status, and stdout/stderr split" | tags="output-contract, agent-mode, human-mode" -->
 
 Every public command has the same two output modes:
 
@@ -60,6 +90,7 @@ command-specific exceptions to the shared rule.
 ---
 
 ## `fclaw run [-a|-h] [--floop <name>] [--text] TEXT`
+<!-- ai: id=cli-run | tasks="Run one synchronous message through a live gateway or embedded runtime and check exit codes 0/1/2" | tags="fclaw-run, exit-codes" -->
 
 Submit one user message and print the matching delivery. This is a
 wrapper around the same runtime-owner path as channels:
@@ -77,7 +108,11 @@ wrapper around the same runtime-owner path as channels:
 ```
 
 The first form emits one compact object with `run_id`, terminal `status`, and
-`result`. The second renders those fields with colored labels.
+`result`. The second renders those fields with colored labels and, when running
+embedded (no live gateway), streams incremental `assistant_text_delta` chunks
+live to stdout before reconciling cleanly against the durable delivery (same
+for embedded `fclaw -i -h`). `-a` stdout stays pure compact JSON/JSONL with no
+incremental fragments.
 
 With no gateway active, `--floop` selects the embedded owner. With a live
 gateway, omitting `--floop` follows the gateway's active floop and an explicit
@@ -87,8 +122,8 @@ value exits before publishing the message and names both floops plus the fix:
 
 When no gateway is active and `--floop` is omitted, the embedded owner reads
 `default_floop` from `config/floofclaw_config.json`; the committed fresh-clone
-value is the mock-backed `hello`. `floofclaw`, `openclaw`, and `companion` are
-provider-backed product/example bundles. `fast` and `thrash_cap` are
+value is the mock-backed `hello`. `floofclaw`, `assistant`, `coder`, and `watchdog` are
+provider-backed product bundles. `fast` and `thrash_cap` are
 test/performance fixtures, not newcomer loops. If the config file is missing,
 malformed, or has no nonempty `default_floop`, the compiled fallback is
 `floofclaw`.
@@ -114,6 +149,7 @@ diagnostic in the result; the floop step id is used only when no more specific
 run error exists.
 
 ## `fclaw action list | exec | auth`
+<!-- ai: id=cli-action | tasks="List actions, execute one action directly with JSON args, or run action-owned auth flow" | tags="fclaw-action, action-exec, action-auth" -->
 
 Discover and invoke the runtime's installed actions from a managed worker or
 another command-line client:
@@ -155,6 +191,7 @@ operator process and emits one compact object containing `ok`, `exit_code`,
 or other operator session.
 
 ## `fclaw operation complete`
+<!-- ai: id=cli-operation-complete | tasks="Submit a detached managed-operation completion claim with operation_id and token" | tags="fclaw-operation-complete, completion-claim-cli" -->
 
 The action-facing managed-operation completion helper. A detached worker (or
 its supervising runner) submits its terminal result through the ordinary bus:
@@ -185,7 +222,31 @@ Subprocess actions that need a long-lived local waiter should detach it with
 `/dev/null`), so the waiter survives the action's own timeout, gateway
 shutdown, and Ctrl-C.
 
+## `fclaw policy decide` / `list`
+<!-- ai: id=cli-policy | tasks="Submit a one-shot external policy decision (allow or deny) or list deferred policy decisions without exposing tokens" | tags="fclaw-policy, policy-decide, policy-list" -->
+
+Resolves or inspects actions deferred by a configured external policy gate (see
+[Generic policy gates](policy-gates.md)):
+
+```bash
+fclaw policy list -a
+fclaw policy list -h --all
+fclaw policy decide -a --id <decision_id> --token <token> --decision allow --reason "approved"
+fclaw policy decide -h --id <decision_id> --token <token> --decision deny --reason "blocked"
+```
+
+- `--id` and `--token` default to `FCLAW_POLICY_DECISION_ID` and
+  `FCLAW_POLICY_TOKEN` when called from a gate-owned helper environment.
+- `policy decide` publishes a narrow `policy_decision_claim` envelope through
+  the bus (durable even when the gateway is stopped). On `allow`, the runtime
+  burns the one-shot token and executes the exact frozen action and arguments
+  without another LLM turn; on `deny`, it records `policy_resolved` (`deny`).
+- `policy list` reads `workspace/memory/state/policy_pending.json` and emits
+  pending decisions (or all retained records with `--all`) without ever
+  printing secret tokens.
+
 ## `fclaw replay <event_log.jsonl>`
+<!-- ai: id=cli-replay | tasks="Replay one run's event_log.jsonl offline to inspect rebuilt state" | tags="cli-replay, replay-command" -->
 
 Re-run the reducer over an event log and print the final state.
 
@@ -198,6 +259,7 @@ formatted state. Output should match the run's `state.json`. This is the
 canonical correctness check that behavior is event-driven.
 
 ## `fclaw view <run>`
+<!-- ai: id=cli-view | tasks="Inspect a run's events, timing, provider calls, and action artifacts (-f, -d)" | tags="fclaw-view, inspect-run" -->
 
 Inspect a run.
 
@@ -226,8 +288,9 @@ values, and flag-shaped values fail with a one-line fix-naming error
 instead of silently running under a default.
 
 ## `fclaw usage`
+<!-- ai: id=cli-usage | tasks="Query token and call usage ledger totals filtered by agent or model profile" | tags="fclaw-usage, usage-ledger" -->
 
-Show LLM usage (tokens, estimated USD, latency, profile) from the current
+Show LLM usage (tokens, latency, profile) from the current
 `workspace/logs/llm_usage.jsonl` segment.
 
 ```bash
@@ -245,12 +308,11 @@ provider evidence remains under
 Default/`-a` output is the same versioned JSON aggregate served by `/v1/usage`,
 with no table text or terminal color. Rows are grouped by agent, profile,
 provider, and model and include provider-reported cached-input tokens when
-available. `estimated_usd` uses the dated `config/pricing.json` table and is
-`null` unless every matching call is priced; `priced_estimated_usd`,
-`priced_calls`, `unpriced_calls`, and `pricing_complete` make partial coverage
-explicit. These are estimates, not provider invoices.
+available. The runtime does not price usage; apply rates outside it (see
+Tokenwatch in `app/tokenwatch/`).
 
 ## `fclaw cacheview`
+<!-- ai: id=cli-cacheview | tasks="Inspect prompt cache prefix overlap across consecutive provider calls for an agent" | tags="fclaw-cacheview, prompt-cache" -->
 
 Compare the latest raw provider request bodies for one LLM-backed agent.
 The command is intentionally agent-scoped because provider prompt caching
@@ -281,6 +343,7 @@ request data, provider cache evidence, shared-prefix boundary, heatmap buckets,
 and summary, without ANSI text.
 
 ## `fclaw auth …`
+<!-- ai: id=cli-auth | tasks="Store, inspect, delete, or format secrets in the local auth store (set-stdin)" | tags="fclaw-auth, set-stdin, secret-store" -->
 
 Manage credentials in FloofClaw's local secret store. Files live in a
 gitignored `./secrets/` in the working directory — part of the
@@ -307,6 +370,7 @@ Default/`-a` mode returns compact objects. For example, `auth get` returns
 that machine-readable form.
 
 ## `fclaw bus …`
+<!-- ai: id=cli-bus | tasks="Publish raw bus envelopes or inspect workspace/logs/bus.jsonl" | tags="fclaw-bus, bus-publish, bus-log" -->
 
 Inspect or publish bus envelopes. Publishing does not create runs; the
 runtime owner consumes inbox envelopes and creates/wakes runs.
@@ -454,6 +518,7 @@ Allocates one ordinary bus identity without publishing anything:
 ```
 
 ## `fclaw affair …`
+<!-- ai: id=cli-affair | tasks="Create, list, pause, resume, close, review, or schedule durable affairs" | tags="fclaw-affair, affair-cli" -->
 
 Manage durable concerns. An affair is a "thing to keep an eye on" —
 distinct from a task. The watcher reactor module fires `affair_review`
@@ -490,6 +555,7 @@ Affair state lives at `workspace/memory/state/affairs.json`. See
 event-gated call contract.
 
 ## `fclaw task cancel <task_id>`
+<!-- ai: id=cli-task-cancel | tasks="Cancel an active durable task by explicit task_id" | tags="fclaw-task-cancel, task-cancel" -->
 
 Cancel one exact open task from the operator CLI:
 
@@ -516,6 +582,7 @@ Agent output is one object:
 ```
 
 ## `fclaw gateway …`
+<!-- ai: id=cli-gateway | tasks="Start, run in foreground, query status, reload floop/config, or stop the gateway daemon" | tags="fclaw-gateway, gateway-start, gateway-reload, gateway-status" -->
 
 Long-running coordinator that owns the reactor.
 
@@ -559,32 +626,36 @@ Configure with:
   clamped so the retry ladder always fits the agent job budget.
 
 ## `fclaw -i`
+<!-- ai: id=cli-interactive | tasks="Open daemon-optional interactive terminal chat (attaches to live gateway or runs embedded)" | tags="fclaw-i, interactive-cli, embedded-interactive" -->
 
-Interactive REPL on the `cli` channel. Each line is submitted through
-the `cli` channel and waits for gateway deliveries. `fclaw -i` does not host
-an embedded runtime owner; a gateway must already be running.
+Interactive REPL on the `cli` channel. If a gateway is already running,
+`fclaw -i` attaches to it and follows its active floop (rejecting a conflicting
+explicit `--floop` before publication). If no gateway is running, `fclaw -i`
+runs embedded in-process turn by turn with no daemon setup required, selecting
+`--floop` or `default_floop`.
 
 ```bash
 ./bin/fclaw -i -h
-./bin/fclaw -i -h --floop openclaw  # assert the live gateway owns openclaw
+./bin/fclaw -i -h --floop hello
+./bin/fclaw -i -a --floop hello   # newline-delimited JSONL on stdout
 ```
 
-Type a line, see the message reply. Ctrl-C to exit. The running gateway owns
-the floop. Omitting `--floop` follows that owner; a matching explicit value is
-an assertion, while a conflict fails before any message is published and
-tells you to run `./bin/fclaw gateway reload -h --floop <name>`. The client never
-switches the live owner itself.
+Type a line, see the message reply, and press Ctrl-D (or Ctrl-C) to exit. When
+a live gateway owns the runtime, omitting `--floop` follows that owner; a
+conflicting value fails before publication and tells you to run
+`./bin/fclaw gateway reload -h --floop <name>`.
 
 ## `fclaw channel <cli|ws|irc>`
+<!-- ai: id=cli-channel | tasks="Run local line-oriented CLI, WS JSONL, or IRC terminal channel bridges" | tags="fclaw-channel, channel-cli" -->
 
 Run a simple stdin/stdout channel shim. These are local pipe interfaces, not
 the gateway's real WebSocket or IRC network adapters.
 
 ```bash
-./bin/fclaw channel cli -h                   # terminal UI; gateway required
-./bin/fclaw channel cli -h --floop openclaw  # assert the live gateway floop
-./bin/fclaw channel ws -a --floop openclaw   # newline JSON: {"text":"..."}
-./bin/fclaw channel irc -a --floop openclaw  # each raw line is chat text
+./bin/fclaw channel cli -h                   # terminal UI (gateway or embedded)
+./bin/fclaw channel cli -h --floop assistant # assert live gateway floop or pick embedded floop
+./bin/fclaw channel ws -a --floop assistant  # newline JSON: {"text":"..."}
+./bin/fclaw channel irc -a --floop assistant # each raw line is chat text
 ```
 
 `channel ws` and `channel irc` can host an embedded owner when no gateway is
@@ -600,6 +671,7 @@ I/O directly inside the reactor. The `fclaw channel` CLI publishes
 events and waits for deliveries; it does not allocate runs itself.
 
 ## `fclaw mcp <sync|secret>`
+<!-- ai: id=cli-mcp | tasks="Sync MCP server tool catalogs into actions/mcp/ or bind MCP secrets" | tags="fclaw-mcp, mcp-sync-cli" -->
 
 Regenerate the actions produced from your MCP servers, and give one server's
 credential to every action generated from it. Both wrap the scripts in
@@ -635,6 +707,7 @@ changed catalog.** Nothing syncs automatically — see
 [MCP servers](../getting-started/mcp.md).
 
 ## `fclaw config get|set|enable|disable`
+<!-- ai: id=cli-config | tasks="Read or update floofclaw_config.json values and action force_disable entries via CLI" | tags="fclaw-config, config-cli" -->
 
 Reads and edits `config/floofclaw_config.json` in place. Keys are dotted
 paths into that file: `bot_name`, `gateway.port`,
@@ -675,6 +748,7 @@ The gateway reads this file at startup and on `gateway reload`; editing it
 under a running gateway does not take effect until one of those.
 
 ## `fclaw clear | actions | adapters | floops | setup | --version`
+<!-- ai: id=cli-utilities | tasks="Reset disposable workspaces, list discovered extensions/adapters/floops, print setup checklist, or check version" | tags="fclaw-clear-cli, fclaw-actions, fclaw-adapters, fclaw-floops, fclaw-setup, fclaw-version" -->
 
 These commands follow the same default-agent/`-h` presentation rule. For
 example, `fclaw actions` returns a compact array while `fclaw actions -h`
@@ -697,6 +771,7 @@ prints its colored table.
 - `--version` / `-v` — emit the version object; `-h` prints a labeled version.
 
 ## `fclaw internal …` (private)
+<!-- ai: id=cli-internal | tasks="Understand private child-process entrypoints such as internal agent-llm and --media handoff" | tags="fclaw-internal, internal-agent-llm" -->
 
 Implementation detail: `internal agent-llm` is the child entrypoint the
 gateway spawns for LLM-backed agents so blocking `llm_call` never runs

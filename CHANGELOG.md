@@ -3,6 +3,142 @@
 FloofClaw follows semantic versioning for public source releases. The public
 release tag and `runtime/version.h` carry the same plain `X.Y.Z` version.
 
+## 0.33.0 — 2026-12-07
+
+### Added
+
+- **Run anywhere and daemon-optional interactive chat (`--root`, `--dir`, `fclaw -i`).**
+  Invoke `bin/fclaw` from any project repository (`--dir` / `FCLAW_PROJECT_DIR`)
+  while keeping runtime state cleanly inside `FCLAW_ROOT/workspace/` without
+  polluting target repos. `fclaw -i` now runs embedded with live streaming when
+  no gateway is running, and attaches transparently when a gateway is active.
+- **Multi-provider SSE streaming and native provider tool calling.**
+  Centralized provider kind dispatch (`runtime/llm/kind.c`), live token
+  streaming in `-h` terminal mode, prompt-cacheable structured
+  `system`/`messages[]` wire bodies (including Anthropic `cache_control`
+  breakpoints), native tool calling across Anthropic, OpenAI Chat, OpenAI
+  Responses, Gemini (with OpenAPI-3.0 Schema allowlist projection for
+  `functionDeclarations`), and OpenRouter, real multi-turn `[assistant, user]`
+  output repair, and **progressive tool discovery** (`bootstrap_actions` +
+  append-only `action_list(name=...)` promotion preserving byte-identical cached
+  tool prefixes).
+- **Composable gates and next-gen mixed deterministic + AI floops.**
+  Added `&` gate composition and `no_message_delivered`, plus three new shipped
+  floops (`floops/assistant`, `floops/coder`, `floops/watchdog`) and a full
+  next-gen upgrade of flagship `floops/floofclaw`. All combine deterministic
+  zero-LLM `script`/`native` preflight (`/status`, `/affairs`, `/tasks`,
+  `/policy`, `/help`, `[now]`/`[tools]` grounding, `review_close`) with
+  cache-stable progressive-discovery AI agents — cutting `floofclaw`
+  `work_manager` Turn-1 request size by **74%** (24.5 KiB → 6.5 KiB, −87.6% on
+  tools) while automatically discovering deployment-specific and MCP actions.
+- **Generic pre-execution policy gates (`allow` | `deny` | `defer`).**
+  Fail-closed external gate boundary (`policy.gate`, `policy.actions`,
+  `require_approval`), bounded mode-`0600` 32-slot `policy_pending.json`,
+  `fclaw policy decide|list` CLI, reserved `policy_` bus namespace, zero-LLM
+  frozen-action resume on `allow`, and reference gates under
+  `actions/common/_policy/` (`rules_gate.sh`, `webhook_gate.sh`). Documented in
+  `docs/reference/policy-gates.md`.
+- **Isolated `git_worktree` action (`actions/common/git_worktree/`).**
+  Manages safe per-task Git worktrees (`create`, `list`, `status`, `diff`,
+  `merge`, `remove`) with strict path and branch validation.
+- **Multi-backend `web_search` action (`actions/common/web_search/`).**
+  Live web search supporting Brave Search, Tavily, self-hosted SearXNG, and
+  Gemini Google Search grounding with strict `FCLAW_SECRET_FD` credential
+  isolation, mode-`0600` curl header files, and `< 4096`-byte bounded responses.
+  Also bounded `actions/core/bash/run.sh` JSON output below the 4096-byte action
+  result ceiling so large command outputs truncate cleanly instead of failing
+  with `result_too_large`.
+- **Filesystem-as-status contract (`docs/reference/workspace-status.md`).**
+  Documents exact durable paths, schemas, and mutation order for custom
+  dashboards and sidecars, backed by a standalone stdlib-only
+  `app/pulse/generate.py` reference reader.
+- **Linux x86_64 prebuilt release archive.** The existing binary
+  archive entry point can build `linux-x86_64-musl` through a digest-pinned
+  local builder. It statically links musl, libcurl, and OpenSSL, rejects ELF
+  interpreters and shared-library dependencies, confirms all four adapters,
+  and runs the same isolated `hello` smoke before packaging.
+
+### Changed
+
+- **Slimmed C kernel and eliminated startup memory faults.**
+  Evicted `runtime/action_runtime_workers.c` (−1,412 LOC) and
+  `runtime/pulse_projection.c` (−833 LOC), moving `manage_codex` and
+  `manage_claude` to ordinary subprocess actions (`actions/common/_lib/managed_worker.sh`).
+  Shrank static `__DATA`/BSS from 6.63 MiB to **4.19 MiB** and `RtScheduler.pool`
+  from 3.45 MiB to **2.45 MiB** (`rtrun_size=160848`); cold idle gateway Mach
+  `phys_footprint` measures **3.30 MiB** (`ws`) / **4.34 MiB** (all 4 adapters,
+  `release-small` stripped **590,344 B**). `action_list` schema discovery no
+  longer consumes `work_manager`'s 8-step semantic execution budget.
+- **Retired superseded legacy floops (`openclaw`, `companion`).**
+  `floops/assistant` supersedes `openclaw` with 74% smaller Turn-1 requests,
+  cache-stable prompts, zero-LLM slash commands, auto-closing tasks, and quiet
+  scheduled reviews.
+
+### Removed
+
+- **The runtime no longer prices model calls.** It records token facts —
+  input, output, cached, and cache-write tokens per provider and model — and
+  leaves dollars to tools outside it. `config/pricing.json`,
+  `runtime/llm/pricing.c`, and the `FCLAW_PRICING` override are gone.
+  `app/tokenwatch/pricing.json` is now the only price table, owned by
+  Tokenwatch. **Breaking:** `estimated_usd`, `priced_estimated_usd`,
+  `priced_calls`, `unpriced_calls`, and `pricing_complete` are removed from
+  `fclaw usage -a`, `/v1/usage`, and the model-facing `usage` projection; the
+  human `fclaw usage` table drops `est_usd`; provider-call meta replaces
+  `budget_reserved_usd`/`budget_settled_usd` with
+  `budget_reserved_tokens`/`budget_settled_tokens`.
+- **`limits.daily_usd` is replaced by `limits.daily_tokens`.** A daily cap
+  on a provider's input + output tokens keeps the same lock, crash-safe
+  pre-dispatch reservation, settlement to reported usage, refusal release,
+  and forward-only day window. A registry that still sets `daily_usd` now
+  fails to load that provider with an error naming `daily_tokens`, so a
+  configured cap never silently becomes no cap. Media reserves a fixed
+  8,192 tokens per item.
+
+### Fixed
+
+- **Actions refuse a missing required argument instead of running empty
+  work.** `bash` without `cmd` ran an empty shell and recorded
+  `action_succeeded` (reproduced as `run_002`, terminal `done`). Its
+  manifest called `cmd` "required" only in prose; `args_schema.required`
+  listed just `op`. The same gap is closed in `read_file`, `write_file`,
+  `apply_patch`, `web_fetch`, `web_read`, `http_call`, `manage_hermes`, and
+  `git_github`: every argument their descriptions call "Required with
+  op:start" is now in `required`, so the call is rejected as `invalid_args`
+  before `action_started`.
+- **A provider refusal returns its daily cap reservation.** A dispatched
+  request that reported no usage kept its whole pre-dispatch ceiling, so a
+  run of 401s or 422s could exhaust a cap without the provider running
+  anything. A final HTTP 400, 401, 403, 404, 413, or 422, with no earlier
+  attempt ending ambiguously, now releases it. Timeouts, resets, 408, 429,
+  and 5xx still keep it.
+- **An LLM agent can repair an unknown action or invalid arguments.** Both
+  were rejected by the action runner only after the turn committed, so the
+  bounded output repair never saw them: the bad call became an
+  `action_rejected` event and the agent got no correction. Normalized calls
+  are now checked against the loaded registry and each manifest's
+  `args_schema` (after the runner's own coercion) before commit, and the
+  repair prompt names the exact rejection and schema errors. The runner
+  still validates every call at execution, and still owns `not_allowed` and
+  `force_disabled` refusals.
+- **Linux `gateway stop` in containers and GCC 14 build cleanliness.** Armed
+  `SIGTERM`/`SIGINT`/`SIGHUP` via `sigaction` with a non-blocking `O_CLOEXEC`
+  self-pipe registered in the reactor `poll()` set before publishing the
+  gateway PID file, detected zombie/exited processes via `/proc/<pid>/stat`
+  and `GW_RUNTIME_OWNER_LOCK_PATH` release in `gateway_stop()` (fixing false
+  timeouts in Linux containers where PID 1 does not reap orphans), and fixed
+  a GCC 14 `-Wmaybe-uninitialized` warning in `runtime/llm/request.c` plus a
+  1 MiB small-stack overflow in `runtime/action_registry.c`.
+- **Flagship `floofclaw` delivery, grounding, IRC, and `manage_claude` polish.**
+  Removed `"tasks"` from `floops/floofclaw/agents/result_manager/agent.json`
+  `listen` so delivery agents never receive phantom `task.update` payloads;
+  fixed `work_ground/run.sh` to stamp updated `[now]`/`[tools]` context on
+  every `work_rev` change; split multiline IRC replies on `\n` in
+  `adapters/irc/irc_adapter.c`; extracted `.result` text on non-zero
+  `manage_claude` exits; and raised default local Gemini/OpenRouter rate
+  limits in `config/llm_registry.json` from `15 rpm / 500 daily` to
+  `60 rpm / 2000 daily`.
+
 ## 0.32.0 — 2026-09-27
 
 ### Changed

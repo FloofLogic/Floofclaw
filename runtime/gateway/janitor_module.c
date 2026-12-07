@@ -162,7 +162,7 @@ static long long parse_trailing_number(const char *name) {
   return out;
 }
 
-typedef struct { long long num; char name[256]; } DirEntry;
+typedef struct { long long num; char name[96]; } DirEntry;
 
 #define JANITOR_RUNS_SCAN_CAP      2048
 #define JANITOR_WORKER_STORE_SCAN_CAP 4096
@@ -258,6 +258,7 @@ static int list_sorted(const char *dir, const char *prefix,
     if (e->d_name[0] == '.') continue;
     if (prefix && *prefix && strncmp(e->d_name, prefix, strlen(prefix)) != 0)
       continue;
+    if (strlen(e->d_name) >= sizeof(out[0].name)) continue;
     num = parse_trailing_number(e->d_name);
     if (num < 0) continue;
     if (n < cap) {

@@ -18,10 +18,6 @@ int fc_write_file(RtRun *, const char *, const RtActionDef *,
                   const char *, char *, size_t, char *, size_t);
 int fc_rotate_file_intrinsic(RtRun *, const char *, const RtActionDef *,
                              const char *, char *, size_t, char *, size_t);
-int fc_manage_codex(RtRun *, const char *, const RtActionDef *,
-                    const char *, char *, size_t, char *, size_t);
-int fc_manage_claude(RtRun *, const char *, const RtActionDef *,
-                     const char *, char *, size_t, char *, size_t);
 
 int rt_action_resolve_workspace_path(const RtRun *, const char *,
                                      char *, size_t, char *, size_t);

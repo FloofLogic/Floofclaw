@@ -1,4 +1,5 @@
 # Discord and IRC — channel conventions
+<!-- ai-doc: category=operations | tasks="Verify hard channel safety rule: Discord is human-only; automated probes run exclusively on authorized IRC" | tags="discord-and-irc, channel-safety, probe-convention" -->
 
 **Discord is the human channel.** A configured Discord deployment serves
 real product conversation, not an automated test surface.

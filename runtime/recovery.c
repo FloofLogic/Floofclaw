@@ -115,10 +115,26 @@ static int replay_action_record(RtRun *r, const char *type,
       args = json_ref_value_compact_dup(&args_ref);
     rc = rt_action_runner_note_request(r, source, rid, action,
                                        args ? args : "{}", task_id, work_rev);
-    if (rc == 1)
+    if (rc == 1) {
       rt_action_runner_note_trigger(r, rid, trigger_event_id);
+      if (strcmp(r->ctx.event_kind, "policy_resolved") == 0 &&
+          strstr(r->ctx.event_payload_json, "\"decision\":\"allow\"") != NULL) {
+        int pidx = rt_action_runner_pending_index(r, rid);
+        if (pidx >= 0) r->pending_actions[pidx].policy_state = RT_POLICY_ALLOWED;
+      }
+    }
     fc_xfree(args);
     return rc < 0 ? -1 : 0;
+  }
+  if (strcmp(type, "policy_decision") == 0) {
+    char decision[RT_SMALL] = "";
+    if (json_ref_object_get_string(payload, "request_id", rid, sizeof(rid)) == 0 &&
+        json_ref_object_get_string(payload, "decision", decision, sizeof(decision)) == 0 &&
+        strcmp(decision, "allow") == 0) {
+      int pidx = rt_action_runner_pending_index(r, rid);
+      if (pidx >= 0) r->pending_actions[pidx].policy_state = RT_POLICY_ALLOWED;
+    }
+    return 0;
   }
   if (strcmp(type, "action_started") == 0) {
     if (json_ref_object_get_string(payload, "request_id", rid, sizeof(rid)) == 0)

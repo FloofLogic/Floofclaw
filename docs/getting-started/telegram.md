@@ -1,4 +1,5 @@
 # Telegram
+<!-- ai-doc: category=getting-started | tasks="Build with FCLAW_ADAPTERS=telegram, configure BotFather token/polling, chunking, and media attachments" | tags="telegram-setup, telegram-adapter, telegram-media" -->
 
 The Telegram adapter connects a BotFather bot to a FloofClaw deployment.
 It is the simplest channel FloofClaw ships: plain HTTPS both ways, no

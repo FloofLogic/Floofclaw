@@ -17,6 +17,7 @@
 #include "llm/media.h"
 #include "support/timing.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -33,10 +34,88 @@ static const char *opt(int *i, int argc, char **argv, const char *flag) {
   return argv[*i];
 }
 
+#define AGENT_LLM_MAX_MESSAGES 32
+
+typedef struct {
+  char *raw;
+  char *system;
+  char *tools_json;
+  char *roles[AGENT_LLM_MAX_MESSAGES];
+  char *contents[AGENT_LLM_MAX_MESSAGES];
+  LlmMessage messages[AGENT_LLM_MAX_MESSAGES];
+  size_t message_count;
+  int allow_text_message;
+} ParsedStructuredRequest;
+
+static void parsed_structured_request_free(ParsedStructuredRequest *p) {
+  if (!p) return;
+  free(p->raw);
+  free(p->system);
+  free(p->tools_json);
+  for (size_t i = 0; i < p->message_count; ++i) {
+    free(p->roles[i]);
+    free(p->contents[i]);
+  }
+  memset(p, 0, sizeof(*p));
+}
+
+static int parse_structured_request_file(const char *path,
+                                         ParsedStructuredRequest *out) {
+  JsonRef root, sys_ref, msgs_ref, tools_ref, atm_ref;
+  if (!path || !out) return -1;
+  memset(out, 0, sizeof(*out));
+  if (fs_read_text(path, &out->raw, FS_READ_TEXT_DEFAULT_CAP * 4U) != 0 ||
+      !out->raw)
+    goto fail;
+  if (json_ref_top_object(out->raw, &root) != 0) goto fail;
+  if (json_ref_object_get(&root, "system", &sys_ref) == 0 &&
+      sys_ref.type == JSON_REF_STRING) {
+    out->system = json_ref_string_dup(&sys_ref);
+    if (!out->system) goto fail;
+  }
+  if (json_ref_object_get_array(&root, "messages", &msgs_ref) == 0) {
+    size_t n = json_ref_array_size(&msgs_ref);
+    if (n > AGENT_LLM_MAX_MESSAGES) n = AGENT_LLM_MAX_MESSAGES;
+    for (size_t i = 0; i < n; ++i) {
+      JsonRef item, role_ref, content_ref;
+      if (json_ref_array_get(&msgs_ref, i, &item) != 0 ||
+          item.type != JSON_REF_OBJECT)
+        continue;
+      if (json_ref_object_get(&item, "role", &role_ref) != 0 ||
+          role_ref.type != JSON_REF_STRING ||
+          json_ref_object_get(&item, "content", &content_ref) != 0 ||
+          content_ref.type != JSON_REF_STRING)
+        continue;
+      out->roles[out->message_count] = json_ref_string_dup(&role_ref);
+      out->contents[out->message_count] = json_ref_string_dup(&content_ref);
+      if (!out->roles[out->message_count] || !out->contents[out->message_count])
+        goto fail;
+      out->messages[out->message_count].role = out->roles[out->message_count];
+      out->messages[out->message_count].content = out->contents[out->message_count];
+      out->message_count++;
+    }
+  }
+  if (json_ref_object_get_array(&root, "tools", &tools_ref) == 0 &&
+      json_ref_array_size(&tools_ref) > 0U) {
+    out->tools_json = json_ref_value_compact_dup(&tools_ref);
+    if (!out->tools_json) goto fail;
+  }
+  if (json_ref_object_get(&root, "allow_text_message", &atm_ref) == 0 &&
+      atm_ref.type == JSON_REF_BOOL &&
+      strncmp(atm_ref.start, "true", 4) == 0)
+    out->allow_text_message = 1;
+  return 0;
+fail:
+  parsed_structured_request_free(out);
+  return -1;
+}
+
 static int agent_llm_main(int argc, char **argv) {
   const char *agent = NULL, *floop = NULL, *run_dir = NULL, *step_id = NULL;
-  const char *in_path = NULL, *out_path = NULL, *media_path = NULL;
+  const char *in_path = NULL, *req_path = NULL, *out_path = NULL, *media_path = NULL;
   char *step_input = NULL;
+  ParsedStructuredRequest structured;
+  int has_structured = 0;
   LlmMedia *media = NULL;
   size_t media_count = 0U;
   uint64_t media_bytes = 0U;
@@ -46,6 +125,7 @@ static int agent_llm_main(int argc, char **argv) {
   LlmProfile profile;
   int rc;
 
+  memset(&structured, 0, sizeof(structured));
   for (int i = 0; i < argc; ++i) {
     const char *v;
     if ((v = opt(&i, argc, argv, "--agent"))     != NULL) agent     = v;
@@ -53,6 +133,7 @@ static int agent_llm_main(int argc, char **argv) {
     else if ((v = opt(&i, argc, argv, "--run-dir")) != NULL) run_dir  = v;
     else if ((v = opt(&i, argc, argv, "--step-id")) != NULL) step_id  = v;
     else if ((v = opt(&i, argc, argv, "--in"))      != NULL) in_path  = v;
+    else if ((v = opt(&i, argc, argv, "--request")) != NULL) req_path = v;
     else if ((v = opt(&i, argc, argv, "--out"))     != NULL) out_path = v;
     else if ((v = opt(&i, argc, argv, "--media"))   != NULL) media_path = v;
     else {
@@ -64,7 +145,7 @@ static int agent_llm_main(int argc, char **argv) {
     fprintf(stderr,
             "usage: fclaw internal agent-llm --agent <id> --run-dir <dir> "
             "--step-id <id> --in <path> --out <path> [--floop <name>] "
-            "[--media <manifest>]\n");
+            "[--request <path>] [--media <manifest>]\n");
     return 2;
   }
 
@@ -91,23 +172,36 @@ static int agent_llm_main(int argc, char **argv) {
     fprintf(stderr, "internal agent-llm: could not read %s\n", in_path);
     return 1;
   }
+  if (req_path && req_path[0] &&
+      parse_structured_request_file(req_path, &structured) == 0)
+    has_structured = 1;
   (void)step_id;
   if (media_path &&
       llm_media_load(run_dir, media_path, &media, &media_count, &media_bytes,
                      media_err, sizeof(media_err)) != 0) {
     fprintf(stderr, "internal agent-llm: media load failed: %s\n",
             media_err[0] ? media_err : "unknown media error");
+    parsed_structured_request_free(&structured);
     free(step_input);
     return 1;
   }
   {
-    LlmRequest request = {step_input, media, media_count};
+    LlmRequest request = {step_input, media, media_count,
+                          NULL, NULL, 0U, NULL, 0};
+    if (has_structured) {
+      request.system = structured.system;
+      request.messages = structured.messages;
+      request.message_count = structured.message_count;
+      request.tools_json = structured.tools_json;
+      request.allow_text_message = structured.allow_text_message;
+    }
     rc = llm_call_request(run_dir, floop ? floop : rt_default_loop(), agent,
                           &profile, &request,
                           response, sizeof(response));
   }
   (void)media_bytes;
   llm_media_dispose(media);
+  parsed_structured_request_free(&structured);
   free(step_input);
   if (rc != 0) {
     if (response[0] == '{')
@@ -216,52 +310,44 @@ static int free_port_main(int argc, char **argv) {
   return 0;
 }
 
-static int pulse_json_main(int argc, char **argv) {
-  const char *root = ".";
-  int messages = 40, runs = 25;
-  long long now_ms = (long long)timing_wall_ms();
-  char *json;
-  char err[RT_LARGE] = "";
+static int abort_op_main(int argc, char **argv) {
+  const char *worker_handle = NULL;
+  const char *text = "Operation aborted.";
+  const char *root = getenv("FCLAW_ACTION_ROOT");
+  int rc;
   for (int i = 0; i < argc; ++i) {
     const char *v;
-    if ((v = opt(&i, argc, argv, "--root")) != NULL) root = v;
-    else if ((v = opt(&i, argc, argv, "--messages")) != NULL)
-      messages = atoi(v);
-    else if ((v = opt(&i, argc, argv, "--runs")) != NULL)
-      runs = atoi(v);
-    else if ((v = opt(&i, argc, argv, "--now-ms")) != NULL)
-      now_ms = strtoll(v, NULL, 10);
+    if ((v = opt(&i, argc, argv, "--worker-handle")) != NULL) worker_handle = v;
+    else if ((v = opt(&i, argc, argv, "--text")) != NULL) text = v;
     else {
-      fprintf(stderr, "internal pulse-json: unknown arg %s\n", argv[i]);
+      fprintf(stderr, "internal abort-op: unknown arg %s\n", argv[i]);
       return 2;
     }
   }
-  json = (char *)malloc(512U * 1024U);
-  if (!json) return 1;
-  if (rt_pulse_projection_json(root, now_ms, messages, runs,
-                               json, 512U * 1024U,
-                               err, sizeof(err)) != 0) {
-    fprintf(stderr, "internal pulse-json: %s\n",
-            err[0] ? err : "projection failed");
-    free(json);
+  if (!worker_handle || !*worker_handle) {
+    fprintf(stderr, "internal abort-op: --worker-handle is required\n");
+    return 2;
+  }
+  if (root && *root && chdir(root) != 0) {
+    fprintf(stderr, "internal abort-op: cannot enter %s: %s\n",
+            root, strerror(errno));
     return 1;
   }
-  fputs(json, stdout);
-  free(json);
-  return 0;
+  rc = rt_operation_submit_abort_claim(worker_handle, text);
+  return rc < 0 ? 1 : 0;
 }
 
 int rt_internal_main(int argc, char **argv) {
   if (argc < 1) {
     fprintf(stderr, "usage: fclaw internal <subcommand> ...\n"
-                    "  subcommands: agent-llm, now-ms, free-port, pulse-json, detach\n");
+                    "  subcommands: agent-llm, now-ms, free-port, detach, abort-op\n");
     return 2;
   }
   if (strcmp(argv[0], "agent-llm") == 0) return agent_llm_main(argc - 1, argv + 1);
   if (strcmp(argv[0], "detach")    == 0) return detach_main(argc - 1, argv + 1);
+  if (strcmp(argv[0], "abort-op")  == 0) return abort_op_main(argc - 1, argv + 1);
   if (strcmp(argv[0], "now-ms")    == 0) return now_ms_main(argc - 1, argv + 1);
   if (strcmp(argv[0], "free-port") == 0) return free_port_main(argc - 1, argv + 1);
-  if (strcmp(argv[0], "pulse-json") == 0) return pulse_json_main(argc - 1, argv + 1);
   fprintf(stderr, "internal: unknown subcommand %s\n", argv[0]);
   return 2;
 }

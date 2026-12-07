@@ -1,17 +1,18 @@
 # Testing
+<!-- ai-doc: category=concepts | tasks="Understand make checks, make test, isolated test copies, make test-full, make robustness, and live-smoke layers" | tags="testing, isolated-copy, robustness-gate, test-layers" -->
 
 `make test` has these layers:
 
 | layer | binary/script | purpose |
 |---|---|---|
-| **Unit** | `bin/fclaw_unit_tests` | 49 fast C checks for budgets and boundary contracts |
-| **Integration** | `bin/fclaw_integration_tests` | 201 in-process scheduler/runtime checks across four isolated workers |
+| **Unit** | `bin/fclaw_unit_tests` | 55 fast C checks for budgets and boundary contracts |
+| **Integration** | `bin/fclaw_integration_tests` | 217 in-process scheduler/runtime checks across four isolated workers |
 | **Isolation** | `tests/test_fixture_isolation.sh` | harness-control refusal and killed-fixture checkout preservation |
-| **Public contracts** | `tests/test_cli_output_modes.sh`, `tests/test_version_contract.sh`, `tests/test_action_cli.sh` | uniform output modes, release versioning, and the managed-worker action bridge |
+| **Public contracts** | `tests/test_cli_output_modes.sh`, `tests/test_version_contract.sh`, `tests/test_action_cli.sh`, `tests/test_policy_gate.sh`, `tests/test_git_worktree.sh`, `tests/test_run_anywhere_cli.sh` | uniform output modes, versioning, policy gates, worktree isolation, run-anywhere CLI |
 | **Local client** | `tests/test_local_client_api.sh` | authenticated fixed HTTP/WS routes, streaming lifecycle, failure, fallback, and bounds |
-| **Actions and apps** | `tests/test_web_read_action.sh`, `tests/test_tokenwatch_app.sh` | bundled extraction and inspection-view contracts |
+| **Actions, floops, and apps** | `tests/test_web_read_action.sh`, `tests/test_tokenwatch_app.sh`, `tests/test_pulse_app.sh`, `tests/test_mixed_floops.sh`, `tests/test_assistant_floop.sh`, `tests/test_floofclaw_nextgen.sh` | bundled extraction, standalone filesystem-reading apps, and mixed/next-gen floops |
 | **Recovery** | `tests/test_managed_handle_restart.sh` | restart recovery |
-| **Smoke** | `tests/smoke_lookup_and_poem.sh` | one isolated, mock-provider-backed scenario through `openclaw` and one through `floofclaw` |
+| **Smoke** | `tests/smoke_lookup_and_poem.sh` | one isolated, mock-provider-backed scenario through `assistant` and one through `floofclaw` |
 
 Independent shell contracts also run in four fixed workers. The slower
 rebuild-class contracts—mock-only, adapter selection, and Android ARM64 build
